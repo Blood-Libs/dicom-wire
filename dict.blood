@@ -1,0 +1,463 @@
+/// Essential NEMA DICOM PS3.6 Standard Data Dictionary:
+/// File Meta (`0002`), General/Study/Series/SOP (`0008`, `0020`), Patient (`0010`),
+/// Acquisition/Equipment (`0018`), Image/Pixel (`0028`, `7FE0`), Procedure/RWV (`0040`),
+/// Selector (`0072`), and Overlay (`60xx,3000`).
+///
+/// Static O(1) lookup by packed `u32` tag with zero heap allocations and zero startup cost.
+namespace dicom_wire
+
+/// Dictionary entry describing a standard DICOM attribute tag.
+@derive(Eq, Show)
+pub struct TagInfo {
+    pub tag: Tag
+    pub vr: Vr
+    pub keyword: str
+}
+
+// ---------------------------------------------------------------------------
+// Group 0002: File Meta Information
+// ---------------------------------------------------------------------------
+pub const TAG_FILE_META_INFORMATION_GROUP_LENGTH: Tag = Tag { group: 0x0002u16, element: 0x0000u16 }
+pub const TAG_FILE_META_INFORMATION_VERSION: Tag = Tag { group: 0x0002u16, element: 0x0001u16 }
+pub const TAG_MEDIA_STORAGE_SOP_CLASS_UID: Tag = Tag { group: 0x0002u16, element: 0x0002u16 }
+pub const TAG_MEDIA_STORAGE_SOP_INSTANCE_UID: Tag = Tag { group: 0x0002u16, element: 0x0003u16 }
+pub const TAG_TRANSFER_SYNTAX_UID: Tag = Tag { group: 0x0002u16, element: 0x0010u16 }
+pub const TAG_IMPLEMENTATION_CLASS_UID: Tag = Tag { group: 0x0002u16, element: 0x0012u16 }
+pub const TAG_IMPLEMENTATION_VERSION_NAME: Tag = Tag { group: 0x0002u16, element: 0x0013u16 }
+pub const TAG_SOURCE_APPLICATION_ENTITY_TITLE: Tag = Tag { group: 0x0002u16, element: 0x0016u16 }
+pub const TAG_SENDING_APPLICATION_ENTITY_TITLE: Tag = Tag { group: 0x0002u16, element: 0x0017u16 }
+pub const TAG_RECEIVING_APPLICATION_ENTITY_TITLE: Tag = Tag { group: 0x0002u16, element: 0x0018u16 }
+pub const TAG_PRIVATE_INFORMATION_CREATOR_UID: Tag = Tag { group: 0x0002u16, element: 0x0100u16 }
+pub const TAG_PRIVATE_INFORMATION: Tag = Tag { group: 0x0002u16, element: 0x0102u16 }
+
+// ---------------------------------------------------------------------------
+// Group 0008: Identifying & Study/Series/SOP Metadata
+// ---------------------------------------------------------------------------
+pub const TAG_SPECIFIC_CHARACTER_SET: Tag = Tag { group: 0x0008u16, element: 0x0005u16 }
+pub const TAG_IMAGE_TYPE: Tag = Tag { group: 0x0008u16, element: 0x0008u16 }
+pub const TAG_INSTANCE_CREATION_DATE: Tag = Tag { group: 0x0008u16, element: 0x0012u16 }
+pub const TAG_INSTANCE_CREATION_TIME: Tag = Tag { group: 0x0008u16, element: 0x0013u16 }
+pub const TAG_INSTANCE_COERCION_DATETIME: Tag = Tag { group: 0x0008u16, element: 0x0015u16 }
+pub const TAG_SOP_CLASS_UID: Tag = Tag { group: 0x0008u16, element: 0x0016u16 }
+pub const TAG_SOP_INSTANCE_UID: Tag = Tag { group: 0x0008u16, element: 0x0018u16 }
+pub const TAG_STUDY_DATE: Tag = Tag { group: 0x0008u16, element: 0x0020u16 }
+pub const TAG_SERIES_DATE: Tag = Tag { group: 0x0008u16, element: 0x0021u16 }
+pub const TAG_ACQUISITION_DATE: Tag = Tag { group: 0x0008u16, element: 0x0022u16 }
+pub const TAG_CONTENT_DATE: Tag = Tag { group: 0x0008u16, element: 0x0023u16 }
+pub const TAG_STUDY_TIME: Tag = Tag { group: 0x0008u16, element: 0x0030u16 }
+pub const TAG_SERIES_TIME: Tag = Tag { group: 0x0008u16, element: 0x0031u16 }
+pub const TAG_ACQUISITION_TIME: Tag = Tag { group: 0x0008u16, element: 0x0032u16 }
+pub const TAG_CONTENT_TIME: Tag = Tag { group: 0x0008u16, element: 0x0033u16 }
+pub const TAG_ACCESSION_NUMBER: Tag = Tag { group: 0x0008u16, element: 0x0050u16 }
+pub const TAG_MODALITY: Tag = Tag { group: 0x0008u16, element: 0x0060u16 }
+pub const TAG_MANUFACTURER: Tag = Tag { group: 0x0008u16, element: 0x0070u16 }
+pub const TAG_INSTITUTION_NAME: Tag = Tag { group: 0x0008u16, element: 0x0080u16 }
+pub const TAG_INSTITUTION_ADDRESS: Tag = Tag { group: 0x0008u16, element: 0x0081u16 }
+pub const TAG_REFERRING_PHYSICIAN_NAME: Tag = Tag { group: 0x0008u16, element: 0x0090u16 }
+pub const TAG_CODE_VALUE: Tag = Tag { group: 0x0008u16, element: 0x0100u16 }
+pub const TAG_CODING_SCHEME_DESIGNATOR: Tag = Tag { group: 0x0008u16, element: 0x0102u16 }
+pub const TAG_CODE_MEANING: Tag = Tag { group: 0x0008u16, element: 0x0104u16 }
+pub const TAG_CODING_SCHEME_URL: Tag = Tag { group: 0x0008u16, element: 0x010Eu16 }
+pub const TAG_LONG_CODE_VALUE: Tag = Tag { group: 0x0008u16, element: 0x0119u16 }
+pub const TAG_RECORD_KEY: Tag = Tag { group: 0x0008u16, element: 0x041Bu16 }
+pub const TAG_STATION_NAME: Tag = Tag { group: 0x0008u16, element: 0x1010u16 }
+pub const TAG_STUDY_DESCRIPTION: Tag = Tag { group: 0x0008u16, element: 0x1030u16 }
+pub const TAG_SERIES_DESCRIPTION: Tag = Tag { group: 0x0008u16, element: 0x103Eu16 }
+pub const TAG_INSTITUTIONAL_DEPARTMENT_NAME: Tag = Tag { group: 0x0008u16, element: 0x1040u16 }
+pub const TAG_PERFORMING_PHYSICIAN_NAME: Tag = Tag { group: 0x0008u16, element: 0x1050u16 }
+pub const TAG_OPERATORS_NAME: Tag = Tag { group: 0x0008u16, element: 0x1070u16 }
+pub const TAG_MANUFACTURER_MODEL_NAME: Tag = Tag { group: 0x0008u16, element: 0x1090u16 }
+pub const TAG_REFERENCED_STUDY_SEQUENCE: Tag = Tag { group: 0x0008u16, element: 0x1110u16 }
+pub const TAG_REFERENCED_PERFORMED_PROCEDURE_STEP_SEQUENCE: Tag = Tag { group: 0x0008u16, element: 0x1111u16 }
+pub const TAG_REFERENCED_SERIES_SEQUENCE: Tag = Tag { group: 0x0008u16, element: 0x1115u16 }
+pub const TAG_REFERENCED_IMAGE_SEQUENCE: Tag = Tag { group: 0x0008u16, element: 0x1140u16 }
+pub const TAG_REFERENCED_SOP_CLASS_UID: Tag = Tag { group: 0x0008u16, element: 0x1150u16 }
+pub const TAG_REFERENCED_SOP_INSTANCE_UID: Tag = Tag { group: 0x0008u16, element: 0x1155u16 }
+pub const TAG_SOURCE_IMAGE_SEQUENCE: Tag = Tag { group: 0x0008u16, element: 0x2112u16 }
+pub const TAG_ANATOMIC_REGION_SEQUENCE: Tag = Tag { group: 0x0008u16, element: 0x2218u16 }
+
+// ---------------------------------------------------------------------------
+// Group 0010: Patient
+// ---------------------------------------------------------------------------
+pub const TAG_PATIENT_NAME: Tag = Tag { group: 0x0010u16, element: 0x0010u16 }
+pub const TAG_PATIENT_ID: Tag = Tag { group: 0x0010u16, element: 0x0020u16 }
+pub const TAG_ISSUER_OF_PATIENT_ID: Tag = Tag { group: 0x0010u16, element: 0x0021u16 }
+pub const TAG_PATIENT_BIRTH_DATE: Tag = Tag { group: 0x0010u16, element: 0x0030u16 }
+pub const TAG_PATIENT_BIRTH_TIME: Tag = Tag { group: 0x0010u16, element: 0x0032u16 }
+pub const TAG_PATIENT_SEX: Tag = Tag { group: 0x0010u16, element: 0x0040u16 }
+pub const TAG_OTHER_PATIENT_IDS: Tag = Tag { group: 0x0010u16, element: 0x1000u16 }
+pub const TAG_PATIENT_AGE: Tag = Tag { group: 0x0010u16, element: 0x1010u16 }
+pub const TAG_PATIENT_SIZE: Tag = Tag { group: 0x0010u16, element: 0x1020u16 }
+pub const TAG_PATIENT_WEIGHT: Tag = Tag { group: 0x0010u16, element: 0x1030u16 }
+pub const TAG_PATIENT_ADDRESS: Tag = Tag { group: 0x0010u16, element: 0x1040u16 }
+pub const TAG_ETHNIC_GROUP: Tag = Tag { group: 0x0010u16, element: 0x2160u16 }
+pub const TAG_PATIENT_COMMENTS: Tag = Tag { group: 0x0010u16, element: 0x4000u16 }
+pub const TAG_EXAMINED_BODY_THICKNESS: Tag = Tag { group: 0x0010u16, element: 0x9431u16 }
+
+// ---------------------------------------------------------------------------
+// Group 0018: Acquisition & Equipment
+// ---------------------------------------------------------------------------
+pub const TAG_BODY_PART_EXAMINED: Tag = Tag { group: 0x0018u16, element: 0x0015u16 }
+pub const TAG_SLICE_THICKNESS: Tag = Tag { group: 0x0018u16, element: 0x0050u16 }
+pub const TAG_KVP: Tag = Tag { group: 0x0018u16, element: 0x0060u16 }
+pub const TAG_REPETITION_TIME: Tag = Tag { group: 0x0018u16, element: 0x0080u16 }
+pub const TAG_ECHO_TIME: Tag = Tag { group: 0x0018u16, element: 0x0081u16 }
+pub const TAG_MAGNETIC_FIELD_STRENGTH: Tag = Tag { group: 0x0018u16, element: 0x0087u16 }
+pub const TAG_SPACING_BETWEEN_SLICES: Tag = Tag { group: 0x0018u16, element: 0x0088u16 }
+pub const TAG_DEVICE_SERIAL_NUMBER: Tag = Tag { group: 0x0018u16, element: 0x1000u16 }
+pub const TAG_SOFTWARE_VERSIONS: Tag = Tag { group: 0x0018u16, element: 0x1020u16 }
+pub const TAG_PROTOCOL_NAME: Tag = Tag { group: 0x0018u16, element: 0x1030u16 }
+pub const TAG_RECONSTRUCTION_DIAMETER: Tag = Tag { group: 0x0018u16, element: 0x1100u16 }
+pub const TAG_DISTANCE_SOURCE_TO_DETECTOR: Tag = Tag { group: 0x0018u16, element: 0x1110u16 }
+pub const TAG_DISTANCE_SOURCE_TO_PATIENT: Tag = Tag { group: 0x0018u16, element: 0x1111u16 }
+pub const TAG_GANTRY_DETECTOR_TILT: Tag = Tag { group: 0x0018u16, element: 0x1120u16 }
+pub const TAG_TABLE_HEIGHT: Tag = Tag { group: 0x0018u16, element: 0x1130u16 }
+pub const TAG_EXPOSURE_TIME: Tag = Tag { group: 0x0018u16, element: 0x1150u16 }
+pub const TAG_XRAY_TUBE_CURRENT: Tag = Tag { group: 0x0018u16, element: 0x1151u16 }
+pub const TAG_EXPOSURE: Tag = Tag { group: 0x0018u16, element: 0x1152u16 }
+pub const TAG_CONVOLUTION_KERNEL: Tag = Tag { group: 0x0018u16, element: 0x1210u16 }
+pub const TAG_FLIP_ANGLE: Tag = Tag { group: 0x0018u16, element: 0x1314u16 }
+pub const TAG_PATIENT_POSITION: Tag = Tag { group: 0x0018u16, element: 0x5100u16 }
+pub const TAG_REGION_FLAGS: Tag = Tag { group: 0x0018u16, element: 0x6016u16 }
+pub const TAG_REFERENCE_PIXEL_X0: Tag = Tag { group: 0x0018u16, element: 0x6020u16 }
+pub const TAG_INSTRUCTION_DESCRIPTION: Tag = Tag { group: 0x0018u16, element: 0x9917u16 }
+
+// ---------------------------------------------------------------------------
+// Group 0020: Relationship & Geometry
+// ---------------------------------------------------------------------------
+pub const TAG_STUDY_INSTANCE_UID: Tag = Tag { group: 0x0020u16, element: 0x000Du16 }
+pub const TAG_SERIES_INSTANCE_UID: Tag = Tag { group: 0x0020u16, element: 0x000Eu16 }
+pub const TAG_STUDY_ID: Tag = Tag { group: 0x0020u16, element: 0x0010u16 }
+pub const TAG_SERIES_NUMBER: Tag = Tag { group: 0x0020u16, element: 0x0011u16 }
+pub const TAG_ACQUISITION_NUMBER: Tag = Tag { group: 0x0020u16, element: 0x0012u16 }
+pub const TAG_INSTANCE_NUMBER: Tag = Tag { group: 0x0020u16, element: 0x0013u16 }
+pub const TAG_PATIENT_ORIENTATION: Tag = Tag { group: 0x0020u16, element: 0x0020u16 }
+pub const TAG_IMAGE_POSITION_PATIENT: Tag = Tag { group: 0x0020u16, element: 0x0032u16 }
+pub const TAG_IMAGE_ORIENTATION_PATIENT: Tag = Tag { group: 0x0020u16, element: 0x0037u16 }
+pub const TAG_FRAME_OF_REFERENCE_UID: Tag = Tag { group: 0x0020u16, element: 0x0052u16 }
+pub const TAG_POSITION_REFERENCE_INDICATOR: Tag = Tag { group: 0x0020u16, element: 0x1040u16 }
+pub const TAG_SLICE_LOCATION: Tag = Tag { group: 0x0020u16, element: 0x1041u16 }
+pub const TAG_NUMBER_OF_STUDY_RELATED_SERIES: Tag = Tag { group: 0x0020u16, element: 0x1206u16 }
+pub const TAG_NUMBER_OF_STUDY_RELATED_INSTANCES: Tag = Tag { group: 0x0020u16, element: 0x1208u16 }
+
+// ---------------------------------------------------------------------------
+// Group 0028: Image Presentation & Pixel Attributes
+// ---------------------------------------------------------------------------
+pub const TAG_SAMPLES_PER_PIXEL: Tag = Tag { group: 0x0028u16, element: 0x0002u16 }
+pub const TAG_PHOTOMETRIC_INTERPRETATION: Tag = Tag { group: 0x0028u16, element: 0x0004u16 }
+pub const TAG_PLANAR_CONFIGURATION: Tag = Tag { group: 0x0028u16, element: 0x0006u16 }
+pub const TAG_NUMBER_OF_FRAMES: Tag = Tag { group: 0x0028u16, element: 0x0008u16 }
+pub const TAG_ROWS: Tag = Tag { group: 0x0028u16, element: 0x0010u16 }
+pub const TAG_COLUMNS: Tag = Tag { group: 0x0028u16, element: 0x0011u16 }
+pub const TAG_PIXEL_SPACING: Tag = Tag { group: 0x0028u16, element: 0x0030u16 }
+pub const TAG_BITS_ALLOCATED: Tag = Tag { group: 0x0028u16, element: 0x0100u16 }
+pub const TAG_BITS_STORED: Tag = Tag { group: 0x0028u16, element: 0x0101u16 }
+pub const TAG_HIGH_BIT: Tag = Tag { group: 0x0028u16, element: 0x0102u16 }
+pub const TAG_PIXEL_REPRESENTATION: Tag = Tag { group: 0x0028u16, element: 0x0103u16 }
+pub const TAG_SMALLEST_IMAGE_PIXEL_VALUE: Tag = Tag { group: 0x0028u16, element: 0x0106u16 }
+pub const TAG_LARGEST_IMAGE_PIXEL_VALUE: Tag = Tag { group: 0x0028u16, element: 0x0107u16 }
+pub const TAG_PIXEL_PADDING_VALUE: Tag = Tag { group: 0x0028u16, element: 0x0120u16 }
+pub const TAG_WINDOW_CENTER: Tag = Tag { group: 0x0028u16, element: 0x1050u16 }
+pub const TAG_WINDOW_WIDTH: Tag = Tag { group: 0x0028u16, element: 0x1051u16 }
+pub const TAG_RESCALE_INTERCEPT: Tag = Tag { group: 0x0028u16, element: 0x1052u16 }
+pub const TAG_RESCALE_SLOPE: Tag = Tag { group: 0x0028u16, element: 0x1053u16 }
+pub const TAG_RESCALE_TYPE: Tag = Tag { group: 0x0028u16, element: 0x1054u16 }
+pub const TAG_ICC_PROFILE: Tag = Tag { group: 0x0028u16, element: 0x2000u16 }
+pub const TAG_LOSSY_IMAGE_COMPRESSION: Tag = Tag { group: 0x0028u16, element: 0x2110u16 }
+pub const TAG_VERTICES_OF_THE_REGION: Tag = Tag { group: 0x0028u16, element: 0x9503u16 }
+
+// ---------------------------------------------------------------------------
+// Group 0040 & 0072 & 7FE0: Procedure, Real World Value, Selectors, Pixel Data
+// ---------------------------------------------------------------------------
+pub const TAG_SCHEDULED_PROCEDURE_STEP_SEQUENCE: Tag = Tag { group: 0x0040u16, element: 0x0100u16 }
+pub const TAG_PERFORMED_PROCEDURE_STEP_START_DATE: Tag = Tag { group: 0x0040u16, element: 0x0244u16 }
+pub const TAG_PERFORMED_PROCEDURE_STEP_START_TIME: Tag = Tag { group: 0x0040u16, element: 0x0245u16 }
+pub const TAG_PERFORMED_PROCEDURE_STEP_ID: Tag = Tag { group: 0x0040u16, element: 0x0253u16 }
+pub const TAG_PERFORMED_PROCEDURE_STEP_DESCRIPTION: Tag = Tag { group: 0x0040u16, element: 0x0254u16 }
+pub const TAG_PERFORMED_PROTOCOL_CODE_SEQUENCE: Tag = Tag { group: 0x0040u16, element: 0x0260u16 }
+pub const TAG_SCHEDULED_STEP_ATTRIBUTES_SEQUENCE: Tag = Tag { group: 0x0040u16, element: 0x0270u16 }
+pub const TAG_REQUEST_ATTRIBUTES_SEQUENCE: Tag = Tag { group: 0x0040u16, element: 0x0275u16 }
+pub const TAG_COMMENTS_ON_PERFORMED_PROCEDURE_STEP: Tag = Tag { group: 0x0040u16, element: 0x0280u16 }
+pub const TAG_REAL_WORLD_VALUE_MAPPING_SEQUENCE: Tag = Tag { group: 0x0040u16, element: 0x9096u16 }
+pub const TAG_REAL_WORLD_VALUE_INTERCEPT: Tag = Tag { group: 0x0040u16, element: 0x9224u16 }
+pub const TAG_REAL_WORLD_VALUE_SLOPE: Tag = Tag { group: 0x0040u16, element: 0x9225u16 }
+
+pub const TAG_SELECTOR_ATTRIBUTE: Tag = Tag { group: 0x0072u16, element: 0x0026u16 }
+pub const TAG_SELECTOR_OW_VALUE: Tag = Tag { group: 0x0072u16, element: 0x0069u16 }
+pub const TAG_SELECTOR_OL_VALUE: Tag = Tag { group: 0x0072u16, element: 0x0075u16 }
+pub const TAG_SELECTOR_OV_VALUE: Tag = Tag { group: 0x0072u16, element: 0x0081u16 }
+pub const TAG_SELECTOR_SV_VALUE: Tag = Tag { group: 0x0072u16, element: 0x0082u16 }
+pub const TAG_SELECTOR_UV_VALUE: Tag = Tag { group: 0x0072u16, element: 0x0083u16 }
+
+pub const TAG_FLOAT_PIXEL_DATA: Tag = Tag { group: 0x7FE0u16, element: 0x0008u16 }
+pub const TAG_DOUBLE_FLOAT_PIXEL_DATA: Tag = Tag { group: 0x7FE0u16, element: 0x0009u16 }
+pub const TAG_PIXEL_DATA: Tag = Tag { group: 0x7FE0u16, element: 0x0010u16 }
+
+/// Look up standard tag metadata (`TagInfo`) by DICOM `Tag`.
+/// Performs zero heap allocations.
+pub fn lookup_tag(tag: Tag) -> Option<TagInfo> {
+    let key: u32 = tag.to_u32()
+    match key {
+        // Group 0002
+        0x0002_0000u32 => .Some(TagInfo { tag, vr: .UL, keyword: "FileMetaInformationGroupLength" }),
+        0x0002_0001u32 => .Some(TagInfo { tag, vr: .OB, keyword: "FileMetaInformationVersion" }),
+        0x0002_0002u32 => .Some(TagInfo { tag, vr: .UI, keyword: "MediaStorageSOPClassUID" }),
+        0x0002_0003u32 => .Some(TagInfo { tag, vr: .UI, keyword: "MediaStorageSOPInstanceUID" }),
+        0x0002_0010u32 => .Some(TagInfo { tag, vr: .UI, keyword: "TransferSyntaxUID" }),
+        0x0002_0012u32 => .Some(TagInfo { tag, vr: .UI, keyword: "ImplementationClassUID" }),
+        0x0002_0013u32 => .Some(TagInfo { tag, vr: .SH, keyword: "ImplementationVersionName" }),
+        0x0002_0016u32 => .Some(TagInfo { tag, vr: .AE, keyword: "SourceApplicationEntityTitle" }),
+        0x0002_0017u32 => .Some(TagInfo { tag, vr: .AE, keyword: "SendingApplicationEntityTitle" }),
+        0x0002_0018u32 => .Some(TagInfo { tag, vr: .AE, keyword: "ReceivingApplicationEntityTitle" }),
+        0x0002_0100u32 => .Some(TagInfo { tag, vr: .UI, keyword: "PrivateInformationCreatorUID" }),
+        0x0002_0102u32 => .Some(TagInfo { tag, vr: .OB, keyword: "PrivateInformation" }),
+
+        // Group 0008
+        0x0008_0005u32 => .Some(TagInfo { tag, vr: .CS, keyword: "SpecificCharacterSet" }),
+        0x0008_0008u32 => .Some(TagInfo { tag, vr: .CS, keyword: "ImageType" }),
+        0x0008_0012u32 => .Some(TagInfo { tag, vr: .DA, keyword: "InstanceCreationDate" }),
+        0x0008_0013u32 => .Some(TagInfo { tag, vr: .TM, keyword: "InstanceCreationTime" }),
+        0x0008_0015u32 => .Some(TagInfo { tag, vr: .DT, keyword: "InstanceCoercionDateTime" }),
+        0x0008_0016u32 => .Some(TagInfo { tag, vr: .UI, keyword: "SOPClassUID" }),
+        0x0008_0018u32 => .Some(TagInfo { tag, vr: .UI, keyword: "SOPInstanceUID" }),
+        0x0008_0020u32 => .Some(TagInfo { tag, vr: .DA, keyword: "StudyDate" }),
+        0x0008_0021u32 => .Some(TagInfo { tag, vr: .DA, keyword: "SeriesDate" }),
+        0x0008_0022u32 => .Some(TagInfo { tag, vr: .DA, keyword: "AcquisitionDate" }),
+        0x0008_0023u32 => .Some(TagInfo { tag, vr: .DA, keyword: "ContentDate" }),
+        0x0008_0030u32 => .Some(TagInfo { tag, vr: .TM, keyword: "StudyTime" }),
+        0x0008_0031u32 => .Some(TagInfo { tag, vr: .TM, keyword: "SeriesTime" }),
+        0x0008_0032u32 => .Some(TagInfo { tag, vr: .TM, keyword: "AcquisitionTime" }),
+        0x0008_0033u32 => .Some(TagInfo { tag, vr: .TM, keyword: "ContentTime" }),
+        0x0008_0050u32 => .Some(TagInfo { tag, vr: .SH, keyword: "AccessionNumber" }),
+        0x0008_0060u32 => .Some(TagInfo { tag, vr: .CS, keyword: "Modality" }),
+        0x0008_0070u32 => .Some(TagInfo { tag, vr: .LO, keyword: "Manufacturer" }),
+        0x0008_0080u32 => .Some(TagInfo { tag, vr: .LO, keyword: "InstitutionName" }),
+        0x0008_0081u32 => .Some(TagInfo { tag, vr: .ST, keyword: "InstitutionAddress" }),
+        0x0008_0090u32 => .Some(TagInfo { tag, vr: .PN, keyword: "ReferringPhysicianName" }),
+        0x0008_0100u32 => .Some(TagInfo { tag, vr: .SH, keyword: "CodeValue" }),
+        0x0008_0102u32 => .Some(TagInfo { tag, vr: .SH, keyword: "CodingSchemeDesignator" }),
+        0x0008_0104u32 => .Some(TagInfo { tag, vr: .LO, keyword: "CodeMeaning" }),
+        0x0008_010Eu32 => .Some(TagInfo { tag, vr: .UR, keyword: "CodingSchemeURL" }),
+        0x0008_0119u32 => .Some(TagInfo { tag, vr: .UC, keyword: "LongCodeValue" }),
+        0x0008_041Bu32 => .Some(TagInfo { tag, vr: .OB, keyword: "RecordKey" }),
+        0x0008_1010u32 => .Some(TagInfo { tag, vr: .SH, keyword: "StationName" }),
+        0x0008_1030u32 => .Some(TagInfo { tag, vr: .LO, keyword: "StudyDescription" }),
+        0x0008_103Eu32 => .Some(TagInfo { tag, vr: .LO, keyword: "SeriesDescription" }),
+        0x0008_1040u32 => .Some(TagInfo { tag, vr: .LO, keyword: "InstitutionalDepartmentName" }),
+        0x0008_1050u32 => .Some(TagInfo { tag, vr: .PN, keyword: "PerformingPhysicianName" }),
+        0x0008_1070u32 => .Some(TagInfo { tag, vr: .PN, keyword: "OperatorsName" }),
+        0x0008_1090u32 => .Some(TagInfo { tag, vr: .LO, keyword: "ManufacturerModelName" }),
+        0x0008_1110u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "ReferencedStudySequence" }),
+        0x0008_1111u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "ReferencedPerformedProcedureStepSequence" }),
+        0x0008_1115u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "ReferencedSeriesSequence" }),
+        0x0008_1140u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "ReferencedImageSequence" }),
+        0x0008_1150u32 => .Some(TagInfo { tag, vr: .UI, keyword: "ReferencedSOPClassUID" }),
+        0x0008_1155u32 => .Some(TagInfo { tag, vr: .UI, keyword: "ReferencedSOPInstanceUID" }),
+        0x0008_2112u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "SourceImageSequence" }),
+        0x0008_2218u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "AnatomicRegionSequence" }),
+
+        // Group 0010
+        0x0010_0010u32 => .Some(TagInfo { tag, vr: .PN, keyword: "PatientName" }),
+        0x0010_0020u32 => .Some(TagInfo { tag, vr: .LO, keyword: "PatientID" }),
+        0x0010_0021u32 => .Some(TagInfo { tag, vr: .LO, keyword: "IssuerOfPatientID" }),
+        0x0010_0030u32 => .Some(TagInfo { tag, vr: .DA, keyword: "PatientBirthDate" }),
+        0x0010_0032u32 => .Some(TagInfo { tag, vr: .TM, keyword: "PatientBirthTime" }),
+        0x0010_0040u32 => .Some(TagInfo { tag, vr: .CS, keyword: "PatientSex" }),
+        0x0010_1000u32 => .Some(TagInfo { tag, vr: .LO, keyword: "OtherPatientIDs" }),
+        0x0010_1010u32 => .Some(TagInfo { tag, vr: .AS, keyword: "PatientAge" }),
+        0x0010_1020u32 => .Some(TagInfo { tag, vr: .DS, keyword: "PatientSize" }),
+        0x0010_1030u32 => .Some(TagInfo { tag, vr: .DS, keyword: "PatientWeight" }),
+        0x0010_1040u32 => .Some(TagInfo { tag, vr: .LO, keyword: "PatientAddress" }),
+        0x0010_2160u32 => .Some(TagInfo { tag, vr: .SH, keyword: "EthnicGroup" }),
+        0x0010_4000u32 => .Some(TagInfo { tag, vr: .LT, keyword: "PatientComments" }),
+        0x0010_9431u32 => .Some(TagInfo { tag, vr: .FL, keyword: "ExaminedBodyThickness" }),
+
+        // Group 0018
+        0x0018_0015u32 => .Some(TagInfo { tag, vr: .CS, keyword: "BodyPartExamined" }),
+        0x0018_0050u32 => .Some(TagInfo { tag, vr: .DS, keyword: "SliceThickness" }),
+        0x0018_0060u32 => .Some(TagInfo { tag, vr: .DS, keyword: "KVP" }),
+        0x0018_0080u32 => .Some(TagInfo { tag, vr: .DS, keyword: "RepetitionTime" }),
+        0x0018_0081u32 => .Some(TagInfo { tag, vr: .DS, keyword: "EchoTime" }),
+        0x0018_0087u32 => .Some(TagInfo { tag, vr: .DS, keyword: "MagneticFieldStrength" }),
+        0x0018_0088u32 => .Some(TagInfo { tag, vr: .DS, keyword: "SpacingBetweenSlices" }),
+        0x0018_1000u32 => .Some(TagInfo { tag, vr: .LO, keyword: "DeviceSerialNumber" }),
+        0x0018_1020u32 => .Some(TagInfo { tag, vr: .LO, keyword: "SoftwareVersions" }),
+        0x0018_1030u32 => .Some(TagInfo { tag, vr: .LO, keyword: "ProtocolName" }),
+        0x0018_1100u32 => .Some(TagInfo { tag, vr: .DS, keyword: "ReconstructionDiameter" }),
+        0x0018_1110u32 => .Some(TagInfo { tag, vr: .DS, keyword: "DistanceSourceToDetector" }),
+        0x0018_1111u32 => .Some(TagInfo { tag, vr: .DS, keyword: "DistanceSourceToPatient" }),
+        0x0018_1120u32 => .Some(TagInfo { tag, vr: .DS, keyword: "GantryDetectorTilt" }),
+        0x0018_1130u32 => .Some(TagInfo { tag, vr: .DS, keyword: "TableHeight" }),
+        0x0018_1150u32 => .Some(TagInfo { tag, vr: .IS, keyword: "ExposureTime" }),
+        0x0018_1151u32 => .Some(TagInfo { tag, vr: .IS, keyword: "XRayTubeCurrent" }),
+        0x0018_1152u32 => .Some(TagInfo { tag, vr: .IS, keyword: "Exposure" }),
+        0x0018_1210u32 => .Some(TagInfo { tag, vr: .SH, keyword: "ConvolutionKernel" }),
+        0x0018_1314u32 => .Some(TagInfo { tag, vr: .DS, keyword: "FlipAngle" }),
+        0x0018_5100u32 => .Some(TagInfo { tag, vr: .CS, keyword: "PatientPosition" }),
+        0x0018_6016u32 => .Some(TagInfo { tag, vr: .UL, keyword: "RegionFlags" }),
+        0x0018_6020u32 => .Some(TagInfo { tag, vr: .SL, keyword: "ReferencePixelX0" }),
+        0x0018_9917u32 => .Some(TagInfo { tag, vr: .UT, keyword: "InstructionDescription" }),
+
+        // Group 0020
+        0x0020_000Du32 => .Some(TagInfo { tag, vr: .UI, keyword: "StudyInstanceUID" }),
+        0x0020_000Eu32 => .Some(TagInfo { tag, vr: .UI, keyword: "SeriesInstanceUID" }),
+        0x0020_0010u32 => .Some(TagInfo { tag, vr: .SH, keyword: "StudyID" }),
+        0x0020_0011u32 => .Some(TagInfo { tag, vr: .IS, keyword: "SeriesNumber" }),
+        0x0020_0012u32 => .Some(TagInfo { tag, vr: .IS, keyword: "AcquisitionNumber" }),
+        0x0020_0013u32 => .Some(TagInfo { tag, vr: .IS, keyword: "InstanceNumber" }),
+        0x0020_0020u32 => .Some(TagInfo { tag, vr: .CS, keyword: "PatientOrientation" }),
+        0x0020_0032u32 => .Some(TagInfo { tag, vr: .DS, keyword: "ImagePositionPatient" }),
+        0x0020_0037u32 => .Some(TagInfo { tag, vr: .DS, keyword: "ImageOrientationPatient" }),
+        0x0020_0052u32 => .Some(TagInfo { tag, vr: .UI, keyword: "FrameOfReferenceUID" }),
+        0x0020_1040u32 => .Some(TagInfo { tag, vr: .LO, keyword: "PositionReferenceIndicator" }),
+        0x0020_1041u32 => .Some(TagInfo { tag, vr: .DS, keyword: "SliceLocation" }),
+        0x0020_1206u32 => .Some(TagInfo { tag, vr: .IS, keyword: "NumberOfStudyRelatedSeries" }),
+        0x0020_1208u32 => .Some(TagInfo { tag, vr: .IS, keyword: "NumberOfStudyRelatedInstances" }),
+
+        // Group 0028
+        0x0028_0002u32 => .Some(TagInfo { tag, vr: .US, keyword: "SamplesPerPixel" }),
+        0x0028_0004u32 => .Some(TagInfo { tag, vr: .CS, keyword: "PhotometricInterpretation" }),
+        0x0028_0006u32 => .Some(TagInfo { tag, vr: .US, keyword: "PlanarConfiguration" }),
+        0x0028_0008u32 => .Some(TagInfo { tag, vr: .IS, keyword: "NumberOfFrames" }),
+        0x0028_0010u32 => .Some(TagInfo { tag, vr: .US, keyword: "Rows" }),
+        0x0028_0011u32 => .Some(TagInfo { tag, vr: .US, keyword: "Columns" }),
+        0x0028_0030u32 => .Some(TagInfo { tag, vr: .DS, keyword: "PixelSpacing" }),
+        0x0028_0100u32 => .Some(TagInfo { tag, vr: .US, keyword: "BitsAllocated" }),
+        0x0028_0101u32 => .Some(TagInfo { tag, vr: .US, keyword: "BitsStored" }),
+        0x0028_0102u32 => .Some(TagInfo { tag, vr: .US, keyword: "HighBit" }),
+        0x0028_0103u32 => .Some(TagInfo { tag, vr: .US, keyword: "PixelRepresentation" }),
+        0x0028_0106u32 => .Some(TagInfo { tag, vr: .US, keyword: "SmallestImagePixelValue" }),
+        0x0028_0107u32 => .Some(TagInfo { tag, vr: .US, keyword: "LargestImagePixelValue" }),
+        0x0028_0120u32 => .Some(TagInfo { tag, vr: .US, keyword: "PixelPaddingValue" }),
+        0x0028_1050u32 => .Some(TagInfo { tag, vr: .DS, keyword: "WindowCenter" }),
+        0x0028_1051u32 => .Some(TagInfo { tag, vr: .DS, keyword: "WindowWidth" }),
+        0x0028_1052u32 => .Some(TagInfo { tag, vr: .DS, keyword: "RescaleIntercept" }),
+        0x0028_1053u32 => .Some(TagInfo { tag, vr: .DS, keyword: "RescaleSlope" }),
+        0x0028_1054u32 => .Some(TagInfo { tag, vr: .LO, keyword: "RescaleType" }),
+        0x0028_2000u32 => .Some(TagInfo { tag, vr: .OB, keyword: "ICCProfile" }),
+        0x0028_2110u32 => .Some(TagInfo { tag, vr: .CS, keyword: "LossyImageCompression" }),
+        0x0028_9503u32 => .Some(TagInfo { tag, vr: .SS, keyword: "VerticesOfTheRegion" }),
+
+        // Group 0040
+        0x0040_0100u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "ScheduledProcedureStepSequence" }),
+        0x0040_0244u32 => .Some(TagInfo { tag, vr: .DA, keyword: "PerformedProcedureStepStartDate" }),
+        0x0040_0245u32 => .Some(TagInfo { tag, vr: .TM, keyword: "PerformedProcedureStepStartTime" }),
+        0x0040_0253u32 => .Some(TagInfo { tag, vr: .SH, keyword: "PerformedProcedureStepID" }),
+        0x0040_0254u32 => .Some(TagInfo { tag, vr: .LO, keyword: "PerformedProcedureStepDescription" }),
+        0x0040_0260u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "PerformedProtocolCodeSequence" }),
+        0x0040_0270u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "ScheduledStepAttributesSequence" }),
+        0x0040_0275u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "RequestAttributesSequence" }),
+        0x0040_0280u32 => .Some(TagInfo { tag, vr: .ST, keyword: "CommentsOnThePerformedProcedureStep" }),
+        0x0040_9096u32 => .Some(TagInfo { tag, vr: .SQ, keyword: "RealWorldValueMappingSequence" }),
+        0x0040_9224u32 => .Some(TagInfo { tag, vr: .FD, keyword: "RealWorldValueIntercept" }),
+        0x0040_9225u32 => .Some(TagInfo { tag, vr: .FD, keyword: "RealWorldValueSlope" }),
+
+        // Group 0072
+        0x0072_0026u32 => .Some(TagInfo { tag, vr: .AT, keyword: "SelectorAttribute" }),
+        0x0072_0069u32 => .Some(TagInfo { tag, vr: .OW, keyword: "SelectorOWValue" }),
+        0x0072_0075u32 => .Some(TagInfo { tag, vr: .OL, keyword: "SelectorOLValue" }),
+        0x0072_0081u32 => .Some(TagInfo { tag, vr: .OV, keyword: "SelectorOVValue" }),
+        0x0072_0082u32 => .Some(TagInfo { tag, vr: .SV, keyword: "SelectorSVValue" }),
+        0x0072_0083u32 => .Some(TagInfo { tag, vr: .UV, keyword: "SelectorUVValue" }),
+
+        // Group 7FE0
+        0x7FE0_0008u32 => .Some(TagInfo { tag, vr: .OF, keyword: "FloatPixelData" }),
+        0x7FE0_0009u32 => .Some(TagInfo { tag, vr: .OD, keyword: "DoubleFloatPixelData" }),
+        0x7FE0_0010u32 => .Some(TagInfo { tag, vr: .OW, keyword: "PixelData" }),
+
+        _ => .None,
+    }
+}
+
+/// Resolve the implicit Value Representation for a tag in Implicit VR Little Endian.
+///
+/// Follows NEMA PS3.5 Section 7.1.3 & `dicom-rs`:
+/// - `(7FE0,0010)` PixelData -> `OW`
+/// - `(60xx,3000)` OverlayData -> `OW`
+/// - `(GGGG,0000)` Group Length -> `UL`
+/// - Private Creator `(odd, 0010..=00FF)` -> `LO`
+/// - Standard dictionary entry -> its declared `Vr`
+/// - Unknown / private data elements -> `UN`
+@inline(always)
+pub fn lookup_vr(tag: Tag) -> Vr {
+    if tag.group == 0x7FE0u16 && tag.element == 0x0010u16 {
+        return .OW
+    }
+    if (tag.group >> 8u16) == 0x0060u16 && tag.element == 0x3000u16 {
+        return .OW
+    }
+    if tag.element == 0x0000u16 {
+        return .UL
+    }
+    if tag.is_private_creator() {
+        return .LO
+    }
+    if lookup_tag(tag) is .Some(info) {
+        return info.vr
+    }
+    .UN
+}
+
+/// Look up a standard DICOM tag by its PS3.6 keyword (e.g. `"PatientName"`, `"PixelData"`).
+pub fn lookup_keyword(keyword: str) -> Option<Tag> {
+    match keyword {
+        "FileMetaInformationGroupLength" => .Some(TAG_FILE_META_INFORMATION_GROUP_LENGTH),
+        "FileMetaInformationVersion" => .Some(TAG_FILE_META_INFORMATION_VERSION),
+        "MediaStorageSOPClassUID" => .Some(TAG_MEDIA_STORAGE_SOP_CLASS_UID),
+        "MediaStorageSOPInstanceUID" => .Some(TAG_MEDIA_STORAGE_SOP_INSTANCE_UID),
+        "TransferSyntaxUID" => .Some(TAG_TRANSFER_SYNTAX_UID),
+        "ImplementationClassUID" => .Some(TAG_IMPLEMENTATION_CLASS_UID),
+        "ImplementationVersionName" => .Some(TAG_IMPLEMENTATION_VERSION_NAME),
+        "SourceApplicationEntityTitle" => .Some(TAG_SOURCE_APPLICATION_ENTITY_TITLE),
+        "SpecificCharacterSet" => .Some(TAG_SPECIFIC_CHARACTER_SET),
+        "ImageType" => .Some(TAG_IMAGE_TYPE),
+        "SOPClassUID" => .Some(TAG_SOP_CLASS_UID),
+        "SOPInstanceUID" => .Some(TAG_SOP_INSTANCE_UID),
+        "StudyDate" => .Some(TAG_STUDY_DATE),
+        "SeriesDate" => .Some(TAG_SERIES_DATE),
+        "StudyTime" => .Some(TAG_STUDY_TIME),
+        "SeriesTime" => .Some(TAG_SERIES_TIME),
+        "AccessionNumber" => .Some(TAG_ACCESSION_NUMBER),
+        "Modality" => .Some(TAG_MODALITY),
+        "Manufacturer" => .Some(TAG_MANUFACTURER),
+        "InstitutionName" => .Some(TAG_INSTITUTION_NAME),
+        "ReferringPhysicianName" => .Some(TAG_REFERRING_PHYSICIAN_NAME),
+        "StationName" => .Some(TAG_STATION_NAME),
+        "StudyDescription" => .Some(TAG_STUDY_DESCRIPTION),
+        "SeriesDescription" => .Some(TAG_SERIES_DESCRIPTION),
+        "ManufacturerModelName" => .Some(TAG_MANUFACTURER_MODEL_NAME),
+        "ReferencedImageSequence" => .Some(TAG_REFERENCED_IMAGE_SEQUENCE),
+        "AnatomicRegionSequence" => .Some(TAG_ANATOMIC_REGION_SEQUENCE),
+        "PatientName" => .Some(TAG_PATIENT_NAME),
+        "PatientID" => .Some(TAG_PATIENT_ID),
+        "PatientBirthDate" => .Some(TAG_PATIENT_BIRTH_DATE),
+        "PatientSex" => .Some(TAG_PATIENT_SEX),
+        "PatientAge" => .Some(TAG_PATIENT_AGE),
+        "PatientWeight" => .Some(TAG_PATIENT_WEIGHT),
+        "SliceThickness" => .Some(TAG_SLICE_THICKNESS),
+        "KVP" => .Some(TAG_KVP),
+        "StudyInstanceUID" => .Some(TAG_STUDY_INSTANCE_UID),
+        "SeriesInstanceUID" => .Some(TAG_SERIES_INSTANCE_UID),
+        "StudyID" => .Some(TAG_STUDY_ID),
+        "SeriesNumber" => .Some(TAG_SERIES_NUMBER),
+        "InstanceNumber" => .Some(TAG_INSTANCE_NUMBER),
+        "ImagePositionPatient" => .Some(TAG_IMAGE_POSITION_PATIENT),
+        "ImageOrientationPatient" => .Some(TAG_IMAGE_ORIENTATION_PATIENT),
+        "SamplesPerPixel" => .Some(TAG_SAMPLES_PER_PIXEL),
+        "PhotometricInterpretation" => .Some(TAG_PHOTOMETRIC_INTERPRETATION),
+        "Rows" => .Some(TAG_ROWS),
+        "Columns" => .Some(TAG_COLUMNS),
+        "PixelSpacing" => .Some(TAG_PIXEL_SPACING),
+        "BitsAllocated" => .Some(TAG_BITS_ALLOCATED),
+        "BitsStored" => .Some(TAG_BITS_STORED),
+        "HighBit" => .Some(TAG_HIGH_BIT),
+        "PixelRepresentation" => .Some(TAG_PIXEL_REPRESENTATION),
+        "WindowCenter" => .Some(TAG_WINDOW_CENTER),
+        "WindowWidth" => .Some(TAG_WINDOW_WIDTH),
+        "RescaleIntercept" => .Some(TAG_RESCALE_INTERCEPT),
+        "RescaleSlope" => .Some(TAG_RESCALE_SLOPE),
+        "ICCProfile" => .Some(TAG_ICC_PROFILE),
+        "PixelData" => .Some(TAG_PIXEL_DATA),
+        _ => .None,
+    }
+}

@@ -1,0 +1,174 @@
+/// Tape-driven property and fuzzing tests (`std.Tape`) for `dicom_wire`.
+///
+/// Guarantees:
+/// - Arbitrary/mutated bytes never trap or panic in `parse_dicom_file`, `parse_dataset`, or
+///   `DicomReader.skip_element` across all Transfer Syntaxes.
+/// - Random valid DICOM datasets round-trip losslessly through Explicit LE, Implicit LE, and
+///   Explicit BE with both defined and undefined `SQ` sequence encodings.
+namespace dicom_wire
+
+priv fn scan_all_headers(slice: [u8]) -> u64 fails { DicomError } {
+    let r: DicomReader = DicomReader.new(slice, .ExplicitVrLittleEndian)
+    let count: u64 = 0u64
+    while true {
+        let .Some(h) = r.next_header()? else {
+            break
+        }
+        count = count + 1u64
+        r.skip_element(h)?
+    }
+    count
+}
+
+test "fuzz_arbitrary_bytes_no_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(256u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push(t.pick(256u64).to_u8())
+        i = i + 1u64
+    }
+    let slice: [u8] = buf.view_of()
+
+    let r_file = try parse_dicom_file(slice)
+    assert r_file.is_ok() || r_file.is_err()
+
+    let r_ele = try parse_dataset(slice, .ExplicitVrLittleEndian)
+    assert r_ele.is_ok() || r_ele.is_err()
+
+    let r_ile = try parse_dataset(slice, .ImplicitVrLittleEndian)
+    assert r_ile.is_ok() || r_ile.is_err()
+
+    let r_ebe = try parse_dataset(slice, .ExplicitVrBigEndian)
+    assert r_ebe.is_ok() || r_ebe.is_err()
+
+    let r_scan = try scan_all_headers(slice)
+    assert r_scan.is_ok() || r_scan.is_err()
+}
+
+test "fuzz_dicm_prefixed_payload_no_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tail_len: u64 = t.pick(160u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(132u64 + tail_len)
+    let p: u64 = 0u64
+    while p < 128u64 {
+        buf.push_byte(0u8)
+        p = p + 1u64
+    }
+    buf.push_str("DICM")
+    let i: u64 = 0u64
+    while i < tail_len {
+        buf.push_byte(t.pick(256u64).to_u8())
+        i = i + 1u64
+    }
+    let res = try parse_dicom_file(buf.view_of())
+    assert res.is_ok() || res.is_err()
+}
+
+test "property_random_dataset_roundtrip_all_transfer_syntaxes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ts_choice: u64 = t.pick(3u64)
+    let ts: TransferSyntax = if ts_choice == 0u64 {
+        .ExplicitVrLittleEndian
+    } else if ts_choice == 1u64 {
+        .ImplicitVrLittleEndian
+    } else {
+        .ExplicitVrBigEndian
+    }
+    let undef_sq: bool = t.pick(2u64) == 1u64
+
+    let rows: u16 = (1u64 + t.pick(512u64)).to_u16()
+    let cols: u16 = (1u64 + t.pick(512u64)).to_u16()
+    let flags: u32 = ((t.pick(65536u64) << 16u64) | t.pick(65536u64)).to_u32()
+    let ref_x: i32 = (t.pick(100000u64).to_i64() - 50000i64).to_i32()
+    let vert: i16 = (t.pick(40000u64).to_i64() - 20000i64).to_i16()
+    let inst_num: i64 = t.pick(10000u64).to_i64() - 5000i64
+    let thick_bits: u32 = (0x4000_0000u64 + t.pick(0x0080_0000u64)).to_u32()
+    let thick: f32 = std.f32.from_bits(thick_bits)
+    let slope_bits: u64 = 0x3FF0_0000_0000_0000u64 + (t.pick(10000u64) << 32u64)
+    let slope: f64 = std.f64.from_bits(slope_bits)
+
+    let meta: FileMetaInfo = FileMetaInfo.new(
+        "1.2.840.10008.5.1.4.1.1.2",
+        "1.2.826.0.1.3680043.10.119.500",
+        ts,
+    )
+    let ds: DicomDataset = DicomDataset.new()
+    ds.put_str(TAG_MODALITY, .CS, "MR")
+    ds.put_str(TAG_PATIENT_NAME, .PN, "Test^Patient")
+    ds.put_f32(TAG_EXAMINED_BODY_THICKNESS, .FL, thick)
+    ds.put_u32(TAG_REGION_FLAGS, .UL, flags)
+    ds.put_i32(TAG_REFERENCE_PIXEL_X0, ref_x)
+    ds.put_str(TAG_INSTANCE_NUMBER, .IS, "$inst_num")
+    ds.put_u16(TAG_ROWS, .US, rows)
+    ds.put_u16(TAG_COLUMNS, .US, cols)
+    ds.put_u16(TAG_PIXEL_REPRESENTATION, .US, 0u16)
+    ds.put_i16(TAG_VERTICES_OF_THE_REGION, vert)
+    ds.put_f64(TAG_REAL_WORLD_VALUE_SLOPE, .FD, slope)
+
+    let n_items: u64 = t.pick(4u64)
+    let sq_items: Vec<DicomDataset> = Vec.with_capacity<DicomDataset>(n_items)
+    let ii: u64 = 0u64
+    while ii < n_items {
+        let item: DicomDataset = DicomDataset.new()
+        item.put_str(TAG_CODE_VALUE, .SH, "C$ii")
+        item.put_str(TAG_CODING_SCHEME_DESIGNATOR, .SH, "SCT")
+        sq_items.push(move item)
+        ii = ii + 1u64
+    }
+    ds.put_sequence(TAG_ANATOMIC_REGION_SEQUENCE, move sq_items)
+
+    let n_words: u64 = 2u64 + t.pick(16u64)
+    let pix: Vec<u8> = Vec.with_capacity<u8>(n_words * 2u64)
+    let wi: u64 = 0u64
+    while wi < n_words {
+        pix.push_u16_le(t.pick(65536u64).to_u16())
+        wi = wi + 1u64
+    }
+    let expected_first_px: u16 = std.bytes.load_u16_le(pix.view_of(), 0u64)
+    ds.put_bytes(TAG_PIXEL_DATA, .OW, pix.view_of())
+
+    let file: DicomFile = DicomFile.new(move meta, ts, move ds)
+    let wopts: WriteOptions = WriteOptions {
+        undefined_sequence_lengths: undef_sq,
+        sort_tags: true,
+    }
+    let encoded: Vec<u8> = write_dicom_file_with_options(file, ts, wopts)?
+    let decoded: DicomFile = parse_dicom_file(encoded.view_of())?
+
+    assert decoded.transfer_syntax == ts
+    assert decoded.dataset.get_str(TAG_MODALITY)? == .Some("MR")
+    assert decoded.dataset.get_str(TAG_PATIENT_NAME)? == .Some("Test^Patient")
+    assert decoded.dataset.get_u16(TAG_ROWS)? == .Some(rows)
+    assert decoded.dataset.get_u16(TAG_COLUMNS)? == .Some(cols)
+    assert decoded.dataset.get_u32(TAG_REGION_FLAGS)? == .Some(flags)
+    assert decoded.dataset.get_i32(TAG_REFERENCE_PIXEL_X0)? == .Some(ref_x)
+    assert decoded.dataset.get_i16(TAG_VERTICES_OF_THE_REGION)? == .Some(vert)
+    assert decoded.dataset.get_is_i64(TAG_INSTANCE_NUMBER)? == .Some(inst_num)
+    let .Some(got_thick) = decoded.dataset.get_f32(TAG_EXAMINED_BODY_THICKNESS)? else {
+        assert false
+        return ()
+    }
+    assert got_thick.to_bits() == thick_bits
+    let .Some(got_slope) = decoded.dataset.get_f64(TAG_REAL_WORLD_VALUE_SLOPE)? else {
+        assert false
+        return ()
+    }
+    assert got_slope.to_bits() == slope_bits
+
+    let .Some(got_sq) = decoded.dataset.get_sequence(TAG_ANATOMIC_REGION_SEQUENCE)? else {
+        assert false
+        return ()
+    }
+    assert got_sq.len() == n_items
+    if n_items > 0u64 {
+        assert got_sq[0u64].get_str(TAG_CODE_VALUE)? == .Some("C0")
+    }
+
+    let .Some(got_px) = decoded.dataset.get(TAG_PIXEL_DATA) else {
+        assert false
+        return ()
+    }
+    assert got_px.as_u16()? == expected_first_px
+}

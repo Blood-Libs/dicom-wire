@@ -1,0 +1,643 @@
+/// Core DICOM PS3.5 / PS3.10 wire types: Tags, all 34 official Value Representations (VRs),
+/// Byte Order, Transfer Syntaxes, and protocol constants.
+namespace dicom_wire
+
+/// Length of the standard DICOM PS3.10 File Preamble in bytes.
+pub const DICM_PREAMBLE_LEN: u64 = 128u64
+
+/// Length of the `"DICM"` prefix immediately following the 128-byte preamble.
+pub const DICM_MAGIC_LEN: u64 = 4u64
+
+/// Sentinel length indicating Undefined Length for `SQ`, `UN`, `OB`/`OW` encapsulated pixel data,
+/// or sequence items (`0xFFFF_FFFF`).
+pub const UNDEFINED_LENGTH: u32 = 0xFFFF_FFFFu32
+
+/// Default maximum nesting depth for `SQ` sequences (DoS protection against nested-SQ bombs).
+pub const MAX_DEPTH: u32 = 64u32
+
+/// Default maximum total elements decoded in a single dataset/file parse call.
+pub const DEFAULT_MAX_ELEMENTS: u64 = 262_144u64
+
+/// Item tag `(FFFE,E000)` starting each item in a sequence or fragment in encapsulated pixel data.
+pub const TAG_ITEM: Tag = Tag { group: 0xFFFEu16, element: 0xE000u16 }
+
+/// Item Delimitation Item tag `(FFFE,E00D)` terminating an undefined-length sequence item.
+pub const TAG_ITEM_DELIMITATION: Tag = Tag { group: 0xFFFEu16, element: 0xE00Du16 }
+
+/// Sequence Delimitation Item tag `(FFFE,E0DD)` terminating an undefined-length sequence or
+/// encapsulated pixel data element.
+pub const TAG_SEQUENCE_DELIMITATION: Tag = Tag { group: 0xFFFEu16, element: 0xE0DDu16 }
+
+/// Endianness used for multi-byte tags, lengths, and binary numeric values.
+@derive(Copy, Eq, Show)
+pub enum ByteOrder {
+    LittleEndian
+    BigEndian
+}
+
+/// DICOM Data Element Tag `(group, element)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Tag {
+    pub group: u16
+    pub element: u16
+}
+
+/// Construct a `Tag` from `(group, element)`.
+@inline(always)
+pub fn Tag.new(group: u16, element: u16) -> Tag {
+    Tag { group, element }
+}
+
+/// Pack `(group, element)` into a sortable `u32` key `(group << 16) | element`.
+@inline(always)
+pub fn Tag.to_u32(t: Tag) -> u32 {
+    (t.group.to_u32() << 16u32) | t.element.to_u32()
+}
+
+/// Unpack a `(group << 16) | element` `u32` key into a `Tag`.
+@inline(always)
+pub fn Tag.from_u32(packed: u32) -> Tag {
+    Tag {
+        group: (packed >> 16u32).to_u16(),
+        element: (packed & 0xFFFFu32).to_u16(),
+    }
+}
+
+/// True iff this tag belongs to a Private Data Element group (`group % 2 == 1`, excluding `FFFE`).
+@inline(always)
+pub fn Tag.is_private(t: Tag) -> bool {
+    (t.group & 1u16) == 1u16
+}
+
+/// True iff this tag is a Private Creator Data Element (`odd group`, element in `0x0010..=0x00FF`).
+@inline(always)
+pub fn Tag.is_private_creator(t: Tag) -> bool {
+    t.is_private() && t.element >= 0x0010u16 && t.element <= 0x00FFu16
+}
+
+/// True iff this tag is in File Meta Information Group `0002`.
+@inline(always)
+pub fn Tag.is_file_meta(t: Tag) -> bool {
+    t.group == 0x0002u16
+}
+
+/// True iff this tag is a sequence/item delimiter tag in group `FFFE`.
+@inline(always)
+pub fn Tag.is_delimiter(t: Tag) -> bool {
+    t.group == 0xFFFEu16
+}
+
+/// True iff this tag is a Group Length element `(GGGG,0000)`.
+@inline(always)
+pub fn Tag.is_group_length(t: Tag) -> bool {
+    t.element == 0x0000u16
+}
+
+priv fn hex_upper_nibble(v: u8) -> u8 {
+    let n: u8 = v & 0x0Fu8
+    if n < 10u8 {
+        48u8 + n
+    } else {
+        55u8 + n
+    }
+}
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(hex_upper_nibble(((v >> 12u16) & 0x0Fu16).to_u8()))
+    out.push_byte(hex_upper_nibble(((v >> 8u16) & 0x0Fu16).to_u8()))
+    out.push_byte(hex_upper_nibble(((v >> 4u16) & 0x0Fu16).to_u8()))
+    out.push_byte(hex_upper_nibble((v & 0x0Fu16).to_u8()))
+}
+
+/// Format a DICOM tag in canonical uppercase notation `(GGGG,EEEE)`.
+pub fn Tag.format(t: Tag) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(11u64)
+    out.push_byte(40u8) // '('
+    push_hex_u16(mut out, t.group)
+    out.push_byte(44u8) // ','
+    push_hex_u16(mut out, t.element)
+    out.push_byte(41u8) // ')'
+    out.to_str() ?? "(0000,0000)"
+}
+
+priv fn hex_digit_val(b: u8) -> Option<u16> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8).to_u16())
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8).to_u16())
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8).to_u16())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_u16(bs: [u8], at: u64) -> u16 fails { DicomError } {
+    let .Some(d0) = hex_digit_val(bs[at]) else { fail .InvalidTagFormat }
+    let .Some(d1) = hex_digit_val(bs[at + 1u64]) else { fail .InvalidTagFormat }
+    let .Some(d2) = hex_digit_val(bs[at + 2u64]) else { fail .InvalidTagFormat }
+    let .Some(d3) = hex_digit_val(bs[at + 3u64]) else { fail .InvalidTagFormat }
+    (d0 << 12u16) | (d1 << 8u16) | (d2 << 4u16) | d3
+}
+
+/// Parse a DICOM tag in `(GGGG,EEEE)`, `GGGG,EEEE`, or `GGGGEEEE` form (case-insensitive hex).
+pub fn Tag.parse(s: str) -> Tag fails { DicomError } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 11u64 {
+        if bs[0u64] != 40u8 || bs[5u64] != 44u8 || bs[10u64] != 41u8 {
+            fail .InvalidTagFormat
+        }
+        let g: u16 = parse_hex_u16(bs, 1u64)?
+        let e: u16 = parse_hex_u16(bs, 6u64)?
+        Tag { group: g, element: e }
+    } else if n == 9u64 {
+        if bs[4u64] != 44u8 {
+            fail .InvalidTagFormat
+        }
+        let g: u16 = parse_hex_u16(bs, 0u64)?
+        let e: u16 = parse_hex_u16(bs, 5u64)?
+        Tag { group: g, element: e }
+    } else if n == 8u64 {
+        let g: u16 = parse_hex_u16(bs, 0u64)?
+        let e: u16 = parse_hex_u16(bs, 4u64)?
+        Tag { group: g, element: e }
+    } else {
+        fail .InvalidTagFormat
+    }
+}
+
+/// All 34 official NEMA DICOM PS3.5 Value Representations (VRs).
+@derive(Copy, Eq, Show)
+pub enum Vr {
+    /// Application Entity (string, max 16 bytes, space-padded)
+    AE
+    /// Age String (string, 4 bytes `nnnD`/`W`/`M`/`Y`, space-padded)
+    AS
+    /// Attribute Tag (4-byte `(group, element)` pair)
+    AT
+    /// Code String (string, max 16 bytes per value, space-padded)
+    CS
+    /// Date (string `YYYYMMDD`, space-padded)
+    DA
+    /// Decimal String (string decimal float, space-padded)
+    DS
+    /// Date Time (string `YYYYMMDDHHMMSS.FFFFFF&ZZXX`, space-padded)
+    DT
+    /// Floating Point Single (IEEE-754 32-bit float)
+    FL
+    /// Floating Point Double (IEEE-754 64-bit float)
+    FD
+    /// Integer String (string decimal integer, space-padded)
+    IS
+    /// Long String (string, max 64 chars per value, space-padded)
+    LO
+    /// Long Text (single string, max 10240 chars, space-padded)
+    LT
+    /// Other Byte (long Explicit VR, zero-padded)
+    OB
+    /// Other Double (long Explicit VR, 64-bit floats)
+    OD
+    /// Other Float (long Explicit VR, 32-bit floats)
+    OF
+    /// Other Long (long Explicit VR, 32-bit unsigned words)
+    OL
+    /// Other 64-bit Very Long (long Explicit VR, 64-bit unsigned words)
+    OV
+    /// Other Word (long Explicit VR, 16-bit words)
+    OW
+    /// Person Name (string `Family^Given^Middle^Prefix^Suffix`, space-padded)
+    PN
+    /// Short String (string, max 16 chars per value, space-padded)
+    SH
+    /// Signed Long (32-bit two's complement integer)
+    SL
+    /// Sequence of Items (long Explicit VR, nested datasets)
+    SQ
+    /// Signed Short (16-bit two's complement integer)
+    SS
+    /// Short Text (single string, max 1024 chars, space-padded)
+    ST
+    /// Signed 64-bit Very Long (long Explicit VR, 64-bit signed integer)
+    SV
+    /// Time (string `HHMMSS.FFFFFF`, space-padded)
+    TM
+    /// Unlimited Characters (long Explicit VR, multi-value string, space-padded)
+    UC
+    /// Unique Identifier (string UID, null-padded `0x00`)
+    UI
+    /// Unsigned Long (32-bit unsigned integer)
+    UL
+    /// Unknown (long Explicit VR, opaque bytes, zero-padded)
+    UN
+    /// Universal Resource Identifier or Locator (long Explicit VR, single string, space-padded)
+    UR
+    /// Unsigned Short (16-bit unsigned integer)
+    US
+    /// Unlimited Text (long Explicit VR, single string, space-padded)
+    UT
+    /// Unsigned 64-bit Very Long (long Explicit VR, 64-bit unsigned integer)
+    UV
+}
+
+/// Decode a two-byte ASCII Value Representation code into a `Vr`.
+@inline(always)
+pub fn Vr.from_bytes(b0: u8, b1: u8) -> Option<Vr> {
+    let code: u16 = (b0.to_u16() << 8u16) | b1.to_u16()
+    match code {
+        0x4145u16 => .Some(.AE),
+        0x4153u16 => .Some(.AS),
+        0x4154u16 => .Some(.AT),
+        0x4353u16 => .Some(.CS),
+        0x4441u16 => .Some(.DA),
+        0x4453u16 => .Some(.DS),
+        0x4454u16 => .Some(.DT),
+        0x464Cu16 => .Some(.FL),
+        0x4644u16 => .Some(.FD),
+        0x4953u16 => .Some(.IS),
+        0x4C4Fu16 => .Some(.LO),
+        0x4C54u16 => .Some(.LT),
+        0x4F42u16 => .Some(.OB),
+        0x4F44u16 => .Some(.OD),
+        0x4F46u16 => .Some(.OF),
+        0x4F4Cu16 => .Some(.OL),
+        0x4F56u16 => .Some(.OV),
+        0x4F57u16 => .Some(.OW),
+        0x504Eu16 => .Some(.PN),
+        0x5348u16 => .Some(.SH),
+        0x534Cu16 => .Some(.SL),
+        0x5351u16 => .Some(.SQ),
+        0x5353u16 => .Some(.SS),
+        0x5354u16 => .Some(.ST),
+        0x5356u16 => .Some(.SV),
+        0x544Du16 => .Some(.TM),
+        0x5543u16 => .Some(.UC),
+        0x5549u16 => .Some(.UI),
+        0x554Cu16 => .Some(.UL),
+        0x554Eu16 => .Some(.UN),
+        0x5552u16 => .Some(.UR),
+        0x5553u16 => .Some(.US),
+        0x5554u16 => .Some(.UT),
+        0x5556u16 => .Some(.UV),
+        _ => .None,
+    }
+}
+
+/// Encode a `Vr` into its two uppercase ASCII wire bytes.
+@inline(always)
+pub fn Vr.to_bytes(vr: Vr) -> (u8, u8) {
+    match vr {
+        .AE => (65u8, 69u8),
+        .AS => (65u8, 83u8),
+        .AT => (65u8, 84u8),
+        .CS => (67u8, 83u8),
+        .DA => (68u8, 65u8),
+        .DS => (68u8, 83u8),
+        .DT => (68u8, 84u8),
+        .FL => (70u8, 76u8),
+        .FD => (70u8, 68u8),
+        .IS => (73u8, 83u8),
+        .LO => (76u8, 79u8),
+        .LT => (76u8, 84u8),
+        .OB => (79u8, 66u8),
+        .OD => (79u8, 68u8),
+        .OF => (79u8, 70u8),
+        .OL => (79u8, 76u8),
+        .OV => (79u8, 86u8),
+        .OW => (79u8, 87u8),
+        .PN => (80u8, 78u8),
+        .SH => (83u8, 72u8),
+        .SL => (83u8, 76u8),
+        .SQ => (83u8, 81u8),
+        .SS => (83u8, 83u8),
+        .ST => (83u8, 84u8),
+        .SV => (83u8, 86u8),
+        .TM => (84u8, 77u8),
+        .UC => (85u8, 67u8),
+        .UI => (85u8, 73u8),
+        .UL => (85u8, 76u8),
+        .UN => (85u8, 78u8),
+        .UR => (85u8, 82u8),
+        .US => (85u8, 83u8),
+        .UT => (85u8, 84u8),
+        .UV => (85u8, 86u8),
+    }
+}
+
+/// Canonical two-character ASCII string name of a `Vr`.
+pub fn Vr.as_str(vr: Vr) -> str {
+    match vr {
+        .AE => "AE",
+        .AS => "AS",
+        .AT => "AT",
+        .CS => "CS",
+        .DA => "DA",
+        .DS => "DS",
+        .DT => "DT",
+        .FL => "FL",
+        .FD => "FD",
+        .IS => "IS",
+        .LO => "LO",
+        .LT => "LT",
+        .OB => "OB",
+        .OD => "OD",
+        .OF => "OF",
+        .OL => "OL",
+        .OV => "OV",
+        .OW => "OW",
+        .PN => "PN",
+        .SH => "SH",
+        .SL => "SL",
+        .SQ => "SQ",
+        .SS => "SS",
+        .ST => "ST",
+        .SV => "SV",
+        .TM => "TM",
+        .UC => "UC",
+        .UI => "UI",
+        .UL => "UL",
+        .UN => "UN",
+        .UR => "UR",
+        .US => "US",
+        .UT => "UT",
+        .UV => "UV",
+    }
+}
+
+/// True iff this VR uses the 12-byte Explicit VR header format (2 reserved bytes `00 00` + 32-bit
+/// length) per NEMA PS3.5 Table 7.1-1.
+///
+/// The 13 long Explicit VRs are: `OB`, `OD`, `OF`, `OL`, `OV`, `OW`, `SQ`, `SV`, `UC`, `UN`,
+/// `UR`, `UT`, `UV`. All other 21 VRs use the 8-byte Explicit VR header with a 16-bit length.
+@inline(always)
+pub fn Vr.is_long_explicit_vr(vr: Vr) -> bool {
+    match vr {
+        .OB | .OD | .OF | .OL | .OV | .OW | .SQ | .SV | .UC | .UN | .UR | .UT | .UV => true,
+        _ => false,
+    }
+}
+
+/// Official NEMA PS3.5 even-length padding byte for this VR:
+/// `0x00` for `UI` and all binary/structural VRs, `0x20` (ASCII space) for string VRs.
+@inline(always)
+pub fn Vr.padding_byte(vr: Vr) -> u8 {
+    match vr {
+        .AE | .AS | .CS | .DA | .DS | .DT | .IS | .LO | .LT | .PN | .SH | .ST | .TM | .UC | .UR | .UT => 0x20u8,
+        _ => 0x00u8,
+    }
+}
+
+/// True iff this VR stores character string data (including `UI`).
+@inline(always)
+pub fn Vr.is_string(vr: Vr) -> bool {
+    match vr {
+        .AE | .AS | .CS | .DA | .DS | .DT | .IS | .LO | .LT | .PN | .SH | .ST | .TM | .UC | .UI | .UR | .UT => true,
+        _ => false,
+    }
+}
+
+/// True iff this string VR permits multiple `\`-delimited values (VM > 1).
+/// `LT`, `ST`, `UR`, and `UT` are single-valued strings and never split on `\`.
+@inline(always)
+pub fn Vr.is_multi_string(vr: Vr) -> bool {
+    match vr {
+        .AE | .AS | .CS | .DA | .DS | .DT | .IS | .LO | .PN | .SH | .TM | .UC | .UI => true,
+        _ => false,
+    }
+}
+
+/// Word width in bytes for endianness-sensitive binary VRs (`2`, `4`, `8`, or `1` if byte-oriented).
+@inline(always)
+pub fn Vr.word_size(vr: Vr) -> u64 {
+    match vr {
+        .US | .SS | .OW | .AT => 2u64,
+        .UL | .SL | .OL | .FL | .OF => 4u64,
+        .UV | .SV | .OV | .FD | .OD => 8u64,
+        _ => 1u64,
+    }
+}
+
+/// Standard Transfer Syntax UID constants.
+pub const UID_IMPLICIT_VR_LE: str = "1.2.840.10008.1.2"
+pub const UID_EXPLICIT_VR_LE: str = "1.2.840.10008.1.2.1"
+pub const UID_EXPLICIT_VR_BE: str = "1.2.840.10008.1.2.2"
+pub const UID_DEFLATED_EXPLICIT_VR_LE: str = "1.2.840.10008.1.2.1.99"
+pub const UID_ENCAPSULATED_UNCOMPRESSED: str = "1.2.840.10008.1.2.1.98"
+pub const UID_JPEG_BASELINE: str = "1.2.840.10008.1.2.4.50"
+pub const UID_JPEG_EXTENDED: str = "1.2.840.10008.1.2.4.51"
+pub const UID_JPEG_LOSSLESS: str = "1.2.840.10008.1.2.4.57"
+pub const UID_JPEG_LOSSLESS_SV1: str = "1.2.840.10008.1.2.4.70"
+pub const UID_JPEG_LS_LOSSLESS: str = "1.2.840.10008.1.2.4.80"
+pub const UID_JPEG_LS_LOSSY: str = "1.2.840.10008.1.2.4.81"
+pub const UID_JPEG2000_LOSSLESS: str = "1.2.840.10008.1.2.4.90"
+pub const UID_JPEG2000: str = "1.2.840.10008.1.2.4.91"
+pub const UID_HTJ2K_LOSSLESS: str = "1.2.840.10008.1.2.4.201"
+pub const UID_RLE_LOSSLESS: str = "1.2.840.10008.1.2.5"
+
+/// Recognized DICOM Transfer Syntaxes.
+@derive(Copy, Eq, Show)
+pub enum TransferSyntax {
+    /// `1.2.840.10008.1.2` — Implicit VR Little Endian (default DICOM Transfer Syntax)
+    ImplicitVrLittleEndian
+    /// `1.2.840.10008.1.2.1` — Explicit VR Little Endian
+    ExplicitVrLittleEndian
+    /// `1.2.840.10008.1.2.2` — Explicit VR Big Endian (retired, widely present in legacy data)
+    ExplicitVrBigEndian
+    /// `1.2.840.10008.1.2.1.99` — Deflated Explicit VR Little Endian
+    DeflatedExplicitVrLittleEndian
+    /// `1.2.840.10008.1.2.1.98` — Encapsulated Uncompressed Explicit VR Little Endian
+    EncapsulatedUncompressed
+    /// `1.2.840.10008.1.2.4.50` — JPEG Baseline (Process 1)
+    JpegBaseline
+    /// `1.2.840.10008.1.2.4.51` — JPEG Extended (Process 2 & 4)
+    JpegExtended
+    /// `1.2.840.10008.1.2.4.57` — JPEG Lossless, Non-Hierarchical (Process 14)
+    JpegLossless
+    /// `1.2.840.10008.1.2.4.70` — JPEG Lossless SV1 (Process 14, Selection Value 1)
+    JpegLosslessSv1
+    /// `1.2.840.10008.1.2.4.80` — JPEG-LS Lossless
+    JpegLsLossless
+    /// `1.2.840.10008.1.2.4.81` — JPEG-LS Lossy (Near-Lossless)
+    JpegLsLossy
+    /// `1.2.840.10008.1.2.4.90` — JPEG 2000 Image Compression (Lossless Only)
+    Jpeg2000Lossless
+    /// `1.2.840.10008.1.2.4.91` — JPEG 2000 Image Compression
+    Jpeg2000
+    /// `1.2.840.10008.1.2.4.201` — High-Throughput JPEG 2000 (Lossless Only)
+    Htj2kLossless
+    /// `1.2.840.10008.1.2.5` — RLE Lossless
+    RleLossless
+    /// Any other recognized encapsulated Explicit VR Little Endian syntax (`1.2.840.10008.1.2.4.*`)
+    OtherEncapsulatedExplicitLe
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    let sb: [u8] = s
+    if bs.len() != sb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        if bs[i] != sb[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+priv fn bytes_starts_with(bs: [u8], prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if bs.len() < pb.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = pb.len()
+    while i < n {
+        if bs[i] != pb[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+/// Trim trailing DICOM UID padding (`0x00` and ASCII whitespace) from a byte slice.
+@inline(always)
+pub fn trim_uid_bytes(raw: [u8]) -> [u8] {
+    let end: u64 = raw.len()
+    while end > 0u64 {
+        let b: u8 = raw[end - 1u64]
+        if b == 0x00u8 || b == 0x20u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    raw[0u64..end]
+}
+
+/// Resolve a `TransferSyntax` directly from raw UID bytes (zero heap allocation).
+pub fn TransferSyntax.from_uid_bytes(raw: [u8]) -> Option<TransferSyntax> {
+    let trimmed: [u8] = trim_uid_bytes(raw)
+    if bytes_eq_str(trimmed, UID_EXPLICIT_VR_LE) {
+        return .Some(.ExplicitVrLittleEndian)
+    }
+    if bytes_eq_str(trimmed, UID_IMPLICIT_VR_LE) {
+        return .Some(.ImplicitVrLittleEndian)
+    }
+    if bytes_eq_str(trimmed, UID_EXPLICIT_VR_BE) {
+        return .Some(.ExplicitVrBigEndian)
+    }
+    if bytes_eq_str(trimmed, UID_DEFLATED_EXPLICIT_VR_LE) {
+        return .Some(.DeflatedExplicitVrLittleEndian)
+    }
+    if bytes_eq_str(trimmed, UID_ENCAPSULATED_UNCOMPRESSED) {
+        return .Some(.EncapsulatedUncompressed)
+    }
+    if bytes_eq_str(trimmed, UID_JPEG_BASELINE) {
+        return .Some(.JpegBaseline)
+    }
+    if bytes_eq_str(trimmed, UID_JPEG_EXTENDED) {
+        return .Some(.JpegExtended)
+    }
+    if bytes_eq_str(trimmed, UID_JPEG_LOSSLESS) {
+        return .Some(.JpegLossless)
+    }
+    if bytes_eq_str(trimmed, UID_JPEG_LOSSLESS_SV1) {
+        return .Some(.JpegLosslessSv1)
+    }
+    if bytes_eq_str(trimmed, UID_JPEG_LS_LOSSLESS) {
+        return .Some(.JpegLsLossless)
+    }
+    if bytes_eq_str(trimmed, UID_JPEG_LS_LOSSY) {
+        return .Some(.JpegLsLossy)
+    }
+    if bytes_eq_str(trimmed, UID_JPEG2000_LOSSLESS) {
+        return .Some(.Jpeg2000Lossless)
+    }
+    if bytes_eq_str(trimmed, UID_JPEG2000) {
+        return .Some(.Jpeg2000)
+    }
+    if bytes_eq_str(trimmed, UID_HTJ2K_LOSSLESS) {
+        return .Some(.Htj2kLossless)
+    }
+    if bytes_eq_str(trimmed, UID_RLE_LOSSLESS) {
+        return .Some(.RleLossless)
+    }
+    if bytes_starts_with(trimmed, "1.2.840.10008.1.2.4.") {
+        return .Some(.OtherEncapsulatedExplicitLe)
+    }
+    .None
+}
+
+/// Resolve a `TransferSyntax` from a UID string (trailing `\0` and spaces ignored).
+pub fn TransferSyntax.from_uid(uid: str) -> Option<TransferSyntax> {
+    let bs: [u8] = uid
+    TransferSyntax.from_uid_bytes(bs)
+}
+
+/// Return the canonical UID string for a `TransferSyntax`.
+pub fn TransferSyntax.uid(ts: TransferSyntax) -> str {
+    match ts {
+        .ImplicitVrLittleEndian => UID_IMPLICIT_VR_LE,
+        .ExplicitVrLittleEndian => UID_EXPLICIT_VR_LE,
+        .ExplicitVrBigEndian => UID_EXPLICIT_VR_BE,
+        .DeflatedExplicitVrLittleEndian => UID_DEFLATED_EXPLICIT_VR_LE,
+        .EncapsulatedUncompressed => UID_ENCAPSULATED_UNCOMPRESSED,
+        .JpegBaseline => UID_JPEG_BASELINE,
+        .JpegExtended => UID_JPEG_EXTENDED,
+        .JpegLossless => UID_JPEG_LOSSLESS,
+        .JpegLosslessSv1 => UID_JPEG_LOSSLESS_SV1,
+        .JpegLsLossless => UID_JPEG_LS_LOSSLESS,
+        .JpegLsLossy => UID_JPEG_LS_LOSSY,
+        .Jpeg2000Lossless => UID_JPEG2000_LOSSLESS,
+        .Jpeg2000 => UID_JPEG2000,
+        .Htj2kLossless => UID_HTJ2K_LOSSLESS,
+        .RleLossless => UID_RLE_LOSSLESS,
+        .OtherEncapsulatedExplicitLe => UID_JPEG_BASELINE,
+    }
+}
+
+/// True iff elements in this Transfer Syntax carry explicit 2-byte VR fields.
+@inline(always)
+pub fn TransferSyntax.is_explicit_vr(ts: TransferSyntax) -> bool {
+    match ts {
+        .ImplicitVrLittleEndian => false,
+        _ => true,
+    }
+}
+
+/// Byte order of this Transfer Syntax.
+@inline(always)
+pub fn TransferSyntax.byte_order(ts: TransferSyntax) -> ByteOrder {
+    match ts {
+        .ExplicitVrBigEndian => .BigEndian,
+        _ => .LittleEndian,
+    }
+}
+
+/// True iff this Transfer Syntax uses compressed or encapsulated Pixel Data framing.
+@inline(always)
+pub fn TransferSyntax.is_encapsulated(ts: TransferSyntax) -> bool {
+    match ts {
+        .ImplicitVrLittleEndian | .ExplicitVrLittleEndian | .ExplicitVrBigEndian | .DeflatedExplicitVrLittleEndian => false,
+        _ => true,
+    }
+}
+
+/// True iff Pixel Data is compressed (JPEG / JPEG-LS / JPEG 2000 / HTJ2K / RLE).
+@inline(always)
+pub fn TransferSyntax.is_compressed(ts: TransferSyntax) -> bool {
+    match ts {
+        .ImplicitVrLittleEndian | .ExplicitVrLittleEndian | .ExplicitVrBigEndian | .EncapsulatedUncompressed => false,
+        _ => true,
+    }
+}
+
+/// True iff the entire dataset stream is raw DEFLATE compressed (`1.2.840.10008.1.2.1.99`).
+@inline(always)
+pub fn TransferSyntax.is_deflated(ts: TransferSyntax) -> bool {
+    ts == .DeflatedExplicitVrLittleEndian
+}

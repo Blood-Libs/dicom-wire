@@ -1,0 +1,10 @@
+/// Pure Blood binary parser, writer, streaming zero-copy scanner, standard tag dictionary,
+/// and PHI anonymizer for NEMA DICOM PS3.5 / PS3.10 medical imaging files.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies (stdlib only),
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "dicom_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

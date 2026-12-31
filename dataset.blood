@@ -1,0 +1,998 @@
+/// Owned DICOM PS3.5 / PS3.10 data model (`DicomFile`, `FileMetaInfo`, `DicomDataset`,
+/// `DicomElement`, `DicomValue`, `EncapsulatedPixelData`) and typed value accessors/builders.
+namespace dicom_wire
+
+/// Encapsulated Pixel Data `(7FE0,0010)` with Basic Offset Table (BOT) and compressed fragments.
+pub struct EncapsulatedPixelData {
+    pub offset_table: Vec<u32>
+    pub fragments: Vec<Vec<u8>>
+}
+
+/// Construct an empty `EncapsulatedPixelData`.
+pub fn EncapsulatedPixelData.new() -> EncapsulatedPixelData {
+    EncapsulatedPixelData {
+        offset_table: Vec.new<u32>(),
+        fragments: Vec.new<Vec<u8>>(),
+    }
+}
+
+/// Total payload bytes across all encapsulated fragments (excluding item headers and BOT).
+pub fn EncapsulatedPixelData.total_fragment_bytes(enc: EncapsulatedPixelData) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = enc.fragments.len()
+    while i < n {
+        if enc.fragments.get_view(i) is .Some(frag) {
+            total = total + frag.len()
+        }
+        i = i + 1u64
+    }
+    total
+}
+
+/// Value payload of a `DicomElement`.
+pub enum DicomValue {
+    /// Raw primitive value bytes encoded in the element's `byte_order`.
+    Bytes(Vec<u8>)
+    /// Sequence (`SQ`) of nested DICOM item datasets.
+    Sequence(Vec<DicomDataset>)
+    /// Encapsulated Pixel Data (`(7FE0,0010)` with undefined length).
+    Encapsulated(EncapsulatedPixelData)
+}
+
+/// Single decoded or constructed DICOM Data Element.
+pub struct DicomElement {
+    pub tag: Tag
+    pub vr: Vr
+    pub length: u32
+    pub byte_order: ByteOrder
+    pub value: DicomValue
+}
+
+/// A DICOM Data Set (ordered collection of Data Elements).
+pub struct DicomDataset {
+    pub byte_order: ByteOrder
+    pub elements: Vec<DicomElement>
+}
+
+/// Parsed File Meta Information Group (`0002`) plus the 128-byte PS3.10 preamble.
+pub struct FileMetaInfo {
+    pub preamble: Vec<u8>
+    pub group_length: u32
+    pub version: (u8, u8)
+    pub media_storage_sop_class_uid: str
+    pub media_storage_sop_instance_uid: str
+    pub transfer_syntax_uid: str
+    pub implementation_class_uid: str
+    pub implementation_version_name: Option<str>
+    pub source_ae_title: Option<str>
+    pub sending_ae_title: Option<str>
+    pub receiving_ae_title: Option<str>
+    pub elements: Vec<DicomElement>
+}
+
+/// Complete DICOM PS3.10 file: File Meta Information + active Transfer Syntax + root Dataset.
+pub struct DicomFile {
+    pub meta: FileMetaInfo
+    pub transfer_syntax: TransferSyntax
+    pub dataset: DicomDataset
+}
+
+// ---------------------------------------------------------------------------
+// Constructors
+// ---------------------------------------------------------------------------
+
+/// Create a default `FileMetaInfo` for a given SOP Class UID, SOP Instance UID, and Transfer Syntax.
+pub fn FileMetaInfo.new(
+    sop_class_uid: str,
+    sop_instance_uid: str,
+    ts: TransferSyntax,
+) -> FileMetaInfo {
+    FileMetaInfo {
+        preamble: Vec.filled<u8>(DICM_PREAMBLE_LEN, 0u8),
+        group_length: 0u32,
+        version: (0u8, 1u8),
+        media_storage_sop_class_uid: sop_class_uid.clone(),
+        media_storage_sop_instance_uid: sop_instance_uid.clone(),
+        transfer_syntax_uid: ts.uid().clone(),
+        implementation_class_uid: "1.2.826.0.1.3680043.10.119",
+        implementation_version_name: .Some("DICOM_WIRE_010"),
+        source_ae_title: .None,
+        sending_ae_title: .None,
+        receiving_ae_title: .None,
+        elements: Vec.new<DicomElement>(),
+    }
+}
+
+/// Create an empty `DicomDataset` with Little Endian byte order.
+pub fn DicomDataset.new() -> DicomDataset {
+    DicomDataset {
+        byte_order: .LittleEndian,
+        elements: Vec.new<DicomElement>(),
+    }
+}
+
+/// Create an empty `DicomDataset` with explicit byte order and pre-allocated element capacity.
+pub fn DicomDataset.with_capacity(byte_order: ByteOrder, cap: u64) -> DicomDataset {
+    DicomDataset {
+        byte_order,
+        elements: Vec.with_capacity<DicomElement>(cap),
+    }
+}
+
+/// Number of top-level elements in the dataset.
+@inline(always)
+pub fn DicomDataset.len(ds: DicomDataset) -> u64 {
+    ds.elements.len()
+}
+
+/// True iff the dataset contains no elements.
+@inline(always)
+pub fn DicomDataset.is_empty(ds: DicomDataset) -> bool {
+    ds.elements.is_empty()
+}
+
+/// Create a `DicomFile` from `FileMetaInfo`, `TransferSyntax`, and `DicomDataset`.
+pub fn DicomFile.new(
+    move meta: FileMetaInfo,
+    ts: TransferSyntax,
+    move dataset: DicomDataset,
+) -> DicomFile {
+    DicomFile {
+        meta,
+        transfer_syntax: ts,
+        dataset,
+    }
+}
+
+/// Copy a `[u8]` slice into an owned `Vec<u8>` via bulk copy.
+@inline(always)
+pub fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    out.push_bytes(src)
+    out
+}
+
+/// Create a raw-bytes `DicomElement` (automatically records byte length).
+pub fn DicomElement.from_bytes(tag: Tag, vr: Vr, byte_order: ByteOrder, raw: [u8]) -> DicomElement {
+    DicomElement {
+        tag,
+        vr,
+        length: raw.len().to_u32(),
+        byte_order,
+        value: .Bytes(copy_slice_to_vec(raw)),
+    }
+}
+
+/// Create a string `DicomElement` from UTF-8 text (unpadded; writer applies even padding).
+pub fn DicomElement.from_str(tag: Tag, vr: Vr, text: str) -> DicomElement {
+    let bs: [u8] = text
+    DicomElement {
+        tag,
+        vr,
+        length: bs.len().to_u32(),
+        byte_order: .LittleEndian,
+        value: .Bytes(copy_slice_to_vec(bs)),
+    }
+}
+
+/// Create a `US`/`OW` element containing a single `u16`.
+pub fn DicomElement.from_u16(tag: Tag, vr: Vr, val: u16) -> DicomElement {
+    let v: Vec<u8> = Vec.with_capacity<u8>(2u64)
+    v.push_u16_le(val)
+    DicomElement {
+        tag,
+        vr,
+        length: 2u32,
+        byte_order: .LittleEndian,
+        value: .Bytes(move v),
+    }
+}
+
+/// Create a `SS` element containing a single `i16`.
+pub fn DicomElement.from_i16(tag: Tag, val: i16) -> DicomElement {
+    let v: Vec<u8> = Vec.with_capacity<u8>(2u64)
+    v.push_u16_le(val.to_u16())
+    DicomElement {
+        tag,
+        vr: .SS,
+        length: 2u32,
+        byte_order: .LittleEndian,
+        value: .Bytes(move v),
+    }
+}
+
+/// Create a `UL`/`OL` element containing a single `u32`.
+pub fn DicomElement.from_u32(tag: Tag, vr: Vr, val: u32) -> DicomElement {
+    let v: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    v.push_u32_le(val)
+    DicomElement {
+        tag,
+        vr,
+        length: 4u32,
+        byte_order: .LittleEndian,
+        value: .Bytes(move v),
+    }
+}
+
+/// Create a `SL` element containing a single `i32`.
+pub fn DicomElement.from_i32(tag: Tag, val: i32) -> DicomElement {
+    let v: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    v.push_u32_le(val.to_u32())
+    DicomElement {
+        tag,
+        vr: .SL,
+        length: 4u32,
+        byte_order: .LittleEndian,
+        value: .Bytes(move v),
+    }
+}
+
+/// Create a `UV`/`OV` element containing a single `u64`.
+pub fn DicomElement.from_u64(tag: Tag, vr: Vr, val: u64) -> DicomElement {
+    let v: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    v.push_u64_le(val)
+    DicomElement {
+        tag,
+        vr,
+        length: 8u32,
+        byte_order: .LittleEndian,
+        value: .Bytes(move v),
+    }
+}
+
+/// Create a `SV` element containing a single `i64`.
+pub fn DicomElement.from_i64(tag: Tag, val: i64) -> DicomElement {
+    let v: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    v.push_u64_le(val.to_u64())
+    DicomElement {
+        tag,
+        vr: .SV,
+        length: 8u32,
+        byte_order: .LittleEndian,
+        value: .Bytes(move v),
+    }
+}
+
+/// Create a `FL`/`OF` element containing a single IEEE-754 `f32`.
+pub fn DicomElement.from_f32(tag: Tag, vr: Vr, val: f32) -> DicomElement {
+    let v: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    v.push_u32_le(val.to_bits())
+    DicomElement {
+        tag,
+        vr,
+        length: 4u32,
+        byte_order: .LittleEndian,
+        value: .Bytes(move v),
+    }
+}
+
+/// Create a `FD`/`OD` element containing a single IEEE-754 `f64`.
+pub fn DicomElement.from_f64(tag: Tag, vr: Vr, val: f64) -> DicomElement {
+    let v: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    v.push_u64_le(val.to_bits())
+    DicomElement {
+        tag,
+        vr,
+        length: 8u32,
+        byte_order: .LittleEndian,
+        value: .Bytes(move v),
+    }
+}
+
+/// Create an `AT` element containing a single attribute `Tag`.
+pub fn DicomElement.from_tag(tag: Tag, target: Tag) -> DicomElement {
+    let v: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    v.push_u16_le(target.group)
+    v.push_u16_le(target.element)
+    DicomElement {
+        tag,
+        vr: .AT,
+        length: 4u32,
+        byte_order: .LittleEndian,
+        value: .Bytes(move v),
+    }
+}
+
+/// Create a `SQ` sequence element from nested item datasets.
+pub fn DicomElement.from_sequence(tag: Tag, move items: Vec<DicomDataset>) -> DicomElement {
+    DicomElement {
+        tag,
+        vr: .SQ,
+        length: UNDEFINED_LENGTH,
+        byte_order: .LittleEndian,
+        value: .Sequence(move items),
+    }
+}
+
+/// Create an encapsulated Pixel Data `(7FE0,0010)` element.
+pub fn DicomElement.from_encapsulated(move enc: EncapsulatedPixelData) -> DicomElement {
+    DicomElement {
+        tag: TAG_PIXEL_DATA,
+        vr: .OB,
+        length: UNDEFINED_LENGTH,
+        byte_order: .LittleEndian,
+        value: .Encapsulated(move enc),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// String trimming helpers (exact PS3.5 / dicom-rs parity)
+// ---------------------------------------------------------------------------
+
+/// Strip trailing DICOM padding (`0x20` and `0x00`) from a single text value byte slice.
+@inline(always)
+pub fn trim_dicom_text_bytes(raw: [u8], _vr: Vr) -> [u8] {
+    let end: u64 = raw.len()
+    while end > 0u64 {
+        let b: u8 = raw[end - 1u64]
+        if b == 0x00u8 || b == 0x20u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    raw[0u64..end]
+}
+
+priv fn trim_ascii_whitespace(raw: [u8]) -> [u8] {
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    while start < end {
+        let b: u8 = raw[start]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x00u8 {
+            start = start + 1u64
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b: u8 = raw[end - 1u64]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x0Au8 || b == 0x0Du8 || b == 0x00u8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    raw[start..end]
+}
+
+priv fn has_backslash(raw: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        if raw[i] == 92u8 {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Write the normalized, padding-trimmed UTF-8 string bytes of a text element into `out`
+/// (reusable buffer; trims trailing `0x20`/`0x00` per `\`-separated component for multi-value VRs,
+/// matching `dicom-rs` `PrimitiveValue::to_str()`).
+pub fn write_trimmed_str_bytes(raw: [u8], vr: Vr, mut out: std.bytes.Bytes) {
+    if raw.len() == 0u64 {
+        return ()
+    }
+    if !vr.is_multi_string() || !has_backslash(raw) {
+        let t: [u8] = trim_dicom_text_bytes(raw, vr)
+        out.push_bytes(t)
+        return ()
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i <= n {
+        if i == n || raw[i] == 92u8 {
+            if start > 0u64 {
+                out.push_byte(92u8)
+            }
+            let seg: [u8] = trim_dicom_text_bytes(raw[start..i], vr)
+            out.push_bytes(seg)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed element accessors
+// ---------------------------------------------------------------------------
+
+/// Borrow the raw primitive byte payload of an element. Fails if the element is a `SQ` or
+/// `Encapsulated` pixel sequence.
+pub fn DicomElement.as_bytes(e: DicomElement) -> [u8] fails { DicomError } {
+    match e.value {
+        .Bytes(bs) => bs.view_of(),
+        _ => fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element },
+    }
+}
+
+/// Decode a text element into a clean `str` with VR-appropriate trailing padding (`0x20`/`0x00`)
+/// removed (per component for multi-valued `\`-delimited VRs).
+pub fn DicomElement.as_str(e: DicomElement) -> str fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if raw.len() == 0u64 {
+        return ""
+    }
+    if !e.vr.is_multi_string() || !has_backslash(raw) {
+        let t: [u8] = trim_dicom_text_bytes(raw, e.vr)
+        return try {
+            std.text.from_utf8_slice(t)?
+        } catch {
+            _ => fail .InvalidUtf8 { offset: 0u64 },
+        }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    write_trimmed_str_bytes(raw, e.vr, mut buf)
+    try {
+        buf.to_str()?
+    } catch {
+        _ => fail .InvalidUtf8 { offset: 0u64 },
+    }
+}
+
+/// Split a multi-valued text element on `\` and trim trailing padding from each component.
+pub fn DicomElement.as_multi_str(e: DicomElement) -> Vec<str> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    let out: Vec<str> = Vec.new<str>()
+    if raw.len() == 0u64 {
+        return out
+    }
+    if !e.vr.is_multi_string() {
+        let s: str = e.as_str()?
+        out.push(move s)
+        return out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i <= n {
+        if i == n || raw[i] == 92u8 {
+            let seg: [u8] = trim_dicom_text_bytes(raw[start..i], e.vr)
+            let s: str = try {
+                std.text.from_utf8_slice(seg)?
+            } catch {
+                _ => fail .InvalidUtf8 { offset: start },
+            }
+            out.push(move s)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Read the first `u16` from a `US`/`OW` (or 2-byte-aligned) element respecting its `byte_order`.
+pub fn DicomElement.as_u16(e: DicomElement) -> u16 fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if raw.len() < 2u64 || (raw.len() & 1u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    load_u16_bo(raw, 0u64, e.byte_order)
+}
+
+/// Read all `u16` values from a `US`/`OW` element respecting its `byte_order`.
+pub fn DicomElement.as_u16_vec(e: DicomElement) -> Vec<u16> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if (raw.len() & 1u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let count: u64 = raw.len() >> 1u64
+    let out: Vec<u16> = Vec.with_capacity<u16>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(load_u16_bo(raw, i, e.byte_order))
+        i = i + 2u64
+    }
+    out
+}
+
+/// Read the first `i16` from a `SS` element respecting its `byte_order`.
+pub fn DicomElement.as_i16(e: DicomElement) -> i16 fails { DicomError } {
+    e.as_u16()?.to_i16()
+}
+
+/// Read all `i16` values from a `SS` element respecting its `byte_order`.
+pub fn DicomElement.as_i16_vec(e: DicomElement) -> Vec<i16> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if (raw.len() & 1u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let count: u64 = raw.len() >> 1u64
+    let out: Vec<i16> = Vec.with_capacity<i16>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(load_u16_bo(raw, i, e.byte_order).to_i16())
+        i = i + 2u64
+    }
+    out
+}
+
+/// Read the first `u32` from a `UL`/`OL` element respecting its `byte_order`.
+pub fn DicomElement.as_u32(e: DicomElement) -> u32 fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if raw.len() < 4u64 || (raw.len() & 3u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    load_u32_bo(raw, 0u64, e.byte_order)
+}
+
+/// Read all `u32` values from a `UL`/`OL` element respecting its `byte_order`.
+pub fn DicomElement.as_u32_vec(e: DicomElement) -> Vec<u32> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if (raw.len() & 3u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let count: u64 = raw.len() >> 2u64
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(load_u32_bo(raw, i, e.byte_order))
+        i = i + 4u64
+    }
+    out
+}
+
+/// Read the first `i32` from a `SL` element respecting its `byte_order`.
+pub fn DicomElement.as_i32(e: DicomElement) -> i32 fails { DicomError } {
+    e.as_u32()?.to_i32()
+}
+
+/// Read all `i32` values from a `SL` element respecting its `byte_order`.
+pub fn DicomElement.as_i32_vec(e: DicomElement) -> Vec<i32> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if (raw.len() & 3u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let count: u64 = raw.len() >> 2u64
+    let out: Vec<i32> = Vec.with_capacity<i32>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(load_u32_bo(raw, i, e.byte_order).to_i32())
+        i = i + 4u64
+    }
+    out
+}
+
+/// Read the first `u64` from a `UV`/`OV` element respecting its `byte_order`.
+pub fn DicomElement.as_u64(e: DicomElement) -> u64 fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if raw.len() < 8u64 || (raw.len() & 7u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    load_u64_bo(raw, 0u64, e.byte_order)
+}
+
+/// Read all `u64` values from a `UV`/`OV` element respecting its `byte_order`.
+pub fn DicomElement.as_u64_vec(e: DicomElement) -> Vec<u64> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if (raw.len() & 7u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let count: u64 = raw.len() >> 3u64
+    let out: Vec<u64> = Vec.with_capacity<u64>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(load_u64_bo(raw, i, e.byte_order))
+        i = i + 8u64
+    }
+    out
+}
+
+/// Read the first `i64` from a `SV` element respecting its `byte_order`.
+pub fn DicomElement.as_i64(e: DicomElement) -> i64 fails { DicomError } {
+    e.as_u64()?.to_i64()
+}
+
+/// Read all `i64` values from a `SV` element respecting its `byte_order`.
+pub fn DicomElement.as_i64_vec(e: DicomElement) -> Vec<i64> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if (raw.len() & 7u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let count: u64 = raw.len() >> 3u64
+    let out: Vec<i64> = Vec.with_capacity<i64>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(load_u64_bo(raw, i, e.byte_order).to_i64())
+        i = i + 8u64
+    }
+    out
+}
+
+/// Read the first IEEE-754 `f32` from a `FL`/`OF` element respecting its `byte_order`.
+pub fn DicomElement.as_f32(e: DicomElement) -> f32 fails { DicomError } {
+    let bits: u32 = e.as_u32()?
+    std.f32.from_bits(bits)
+}
+
+/// Read all IEEE-754 `f32` values from a `FL`/`OF` element respecting its `byte_order`.
+pub fn DicomElement.as_f32_vec(e: DicomElement) -> Vec<f32> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if (raw.len() & 3u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let count: u64 = raw.len() >> 2u64
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(std.f32.from_bits(load_u32_bo(raw, i, e.byte_order)))
+        i = i + 4u64
+    }
+    out
+}
+
+/// Read the first IEEE-754 `f64` from a `FD`/`OD` element respecting its `byte_order`.
+pub fn DicomElement.as_f64(e: DicomElement) -> f64 fails { DicomError } {
+    let bits: u64 = e.as_u64()?
+    std.f64.from_bits(bits)
+}
+
+/// Read all IEEE-754 `f64` values from a `FD`/`OD` element respecting its `byte_order`.
+pub fn DicomElement.as_f64_vec(e: DicomElement) -> Vec<f64> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if (raw.len() & 7u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let count: u64 = raw.len() >> 3u64
+    let out: Vec<f64> = Vec.with_capacity<f64>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(std.f64.from_bits(load_u64_bo(raw, i, e.byte_order)))
+        i = i + 8u64
+    }
+    out
+}
+
+/// Read the first `Tag` from an `AT` element respecting its `byte_order`.
+pub fn DicomElement.as_at(e: DicomElement) -> Tag fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if raw.len() < 4u64 || (raw.len() & 3u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let g: u16 = load_u16_bo(raw, 0u64, e.byte_order)
+    let el: u16 = load_u16_bo(raw, 2u64, e.byte_order)
+    Tag { group: g, element: el }
+}
+
+/// Read all `Tag` values from an `AT` element respecting its `byte_order`.
+pub fn DicomElement.as_at_vec(e: DicomElement) -> Vec<Tag> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    if (raw.len() & 3u64) != 0u64 {
+        fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element }
+    }
+    let count: u64 = raw.len() >> 2u64
+    let out: Vec<Tag> = Vec.with_capacity<Tag>(count)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let g: u16 = load_u16_bo(raw, i, e.byte_order)
+        let el: u16 = load_u16_bo(raw, i + 2u64, e.byte_order)
+        out.push(Tag { group: g, element: el })
+        i = i + 4u64
+    }
+    out
+}
+
+priv fn parse_is_slice(raw: [u8], tag: Tag) -> i64 fails { DicomError } {
+    let t: [u8] = trim_ascii_whitespace(raw)
+    if t.len() == 0u64 {
+        fail .InvalidNumericText { tag_group: tag.group, tag_element: tag.element }
+    }
+    let s: str = try {
+        std.text.from_utf8_slice(t)?
+    } catch {
+        _ => fail .InvalidNumericText { tag_group: tag.group, tag_element: tag.element },
+    }
+    let clean: str = if s.starts_with("+") {
+        s[1u64..s.len()].clone()
+    } else {
+        s
+    }
+    try {
+        std.num.parse_i64(clean)?
+    } catch {
+        _ => fail .InvalidNumericText { tag_group: tag.group, tag_element: tag.element },
+    }
+}
+
+priv fn parse_ds_slice(raw: [u8], tag: Tag) -> f64 fails { DicomError } {
+    let t: [u8] = trim_ascii_whitespace(raw)
+    if t.len() == 0u64 {
+        fail .InvalidNumericText { tag_group: tag.group, tag_element: tag.element }
+    }
+    let s: str = try {
+        std.text.from_utf8_slice(t)?
+    } catch {
+        _ => fail .InvalidNumericText { tag_group: tag.group, tag_element: tag.element },
+    }
+    let clean: str = if s.starts_with("+") {
+        s[1u64..s.len()].clone()
+    } else {
+        s
+    }
+    try {
+        std.num.parse_f64(clean)?
+    } catch {
+        _ => fail .InvalidNumericText { tag_group: tag.group, tag_element: tag.element },
+    }
+}
+
+/// Parse the first Integer String (`IS`) component as `i64`.
+pub fn DicomElement.as_is_i64(e: DicomElement) -> i64 fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    let end: u64 = 0u64
+    while end < raw.len() && raw[end] != 92u8 {
+        end = end + 1u64
+    }
+    parse_is_slice(raw[0u64..end], e.tag)?
+}
+
+/// Parse all `\`-delimited Integer String (`IS`) components as `Vec<i64>`.
+pub fn DicomElement.as_is_i64_vec(e: DicomElement) -> Vec<i64> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    let out: Vec<i64> = Vec.new<i64>()
+    if raw.len() == 0u64 {
+        return out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i <= n {
+        if i == n || raw[i] == 92u8 {
+            out.push(parse_is_slice(raw[start..i], e.tag)?)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Parse the first Decimal String (`DS`) component as `f64`.
+pub fn DicomElement.as_ds_f64(e: DicomElement) -> f64 fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    let end: u64 = 0u64
+    while end < raw.len() && raw[end] != 92u8 {
+        end = end + 1u64
+    }
+    parse_ds_slice(raw[0u64..end], e.tag)?
+}
+
+/// Parse all `\`-delimited Decimal String (`DS`) components as `Vec<f64>`.
+pub fn DicomElement.as_ds_f64_vec(e: DicomElement) -> Vec<f64> fails { DicomError } {
+    let raw: [u8] = e.as_bytes()?
+    let out: Vec<f64> = Vec.new<f64>()
+    if raw.len() == 0u64 {
+        return out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i <= n {
+        if i == n || raw[i] == 92u8 {
+            out.push(parse_ds_slice(raw[start..i], e.tag)?)
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+/// Borrow the item datasets of a `SQ` sequence element.
+pub fn DicomElement.as_sequence(e: DicomElement) -> [DicomDataset] fails { DicomError } {
+    match e.value {
+        .Sequence(items) => items.view_of(),
+        _ => fail .InvalidValueType { tag_group: e.tag.group, tag_element: e.tag.element },
+    }
+}
+
+/// Borrow the encapsulated pixel data payload if this element is encapsulated.
+pub fn DicomElement.as_encapsulated(e: DicomElement) -> Option<view EncapsulatedPixelData> {
+    match e.value {
+        .Encapsulated(enc) => .Some(enc),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dataset lookup, typed getters, and mutators
+// ---------------------------------------------------------------------------
+
+/// Find the index of `tag` in `ds.elements`, or `.None`.
+pub fn DicomDataset.index_of(ds: DicomDataset, tag: Tag) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = ds.elements.len()
+    while i < n {
+        if ds.elements.get_view(i) is .Some(el) {
+            if el.tag == tag {
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+/// Borrow an element by `Tag` without copying.
+pub fn DicomDataset.get(ds: DicomDataset, tag: Tag) -> Option<view DicomElement> {
+    if ds.index_of(tag) is .Some(idx) {
+        return ds.elements.get_view(idx)
+    }
+    .None
+}
+
+/// True iff `tag` is present at the top level of `ds`.
+pub fn DicomDataset.contains(ds: DicomDataset, tag: Tag) -> bool {
+    ds.index_of(tag).is_some()
+}
+
+/// Get trimmed text value of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_str(ds: DicomDataset, tag: Tag) -> Option<str> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_str()?)
+    }
+    .None
+}
+
+/// Get multi-valued `\`-split trimmed strings of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_multi_str(ds: DicomDataset, tag: Tag) -> Option<Vec<str>> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_multi_str()?)
+    }
+    .None
+}
+
+/// Get `u16` value of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_u16(ds: DicomDataset, tag: Tag) -> Option<u16> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_u16()?)
+    }
+    .None
+}
+
+/// Get `i16` value of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_i16(ds: DicomDataset, tag: Tag) -> Option<i16> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_i16()?)
+    }
+    .None
+}
+
+/// Get `u32` value of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_u32(ds: DicomDataset, tag: Tag) -> Option<u32> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_u32()?)
+    }
+    .None
+}
+
+/// Get `i32` value of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_i32(ds: DicomDataset, tag: Tag) -> Option<i32> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_i32()?)
+    }
+    .None
+}
+
+/// Get `f32` value of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_f32(ds: DicomDataset, tag: Tag) -> Option<f32> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_f32()?)
+    }
+    .None
+}
+
+/// Get `f64` value of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_f64(ds: DicomDataset, tag: Tag) -> Option<f64> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_f64()?)
+    }
+    .None
+}
+
+/// Parse an `IS` tag as `i64`, or `.None` if absent.
+pub fn DicomDataset.get_is_i64(ds: DicomDataset, tag: Tag) -> Option<i64> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_is_i64()?)
+    }
+    .None
+}
+
+/// Parse a `DS` tag as `f64`, or `.None` if absent.
+pub fn DicomDataset.get_ds_f64(ds: DicomDataset, tag: Tag) -> Option<f64> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_ds_f64()?)
+    }
+    .None
+}
+
+/// Borrow raw bytes of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_bytes(ds: DicomDataset, tag: Tag) -> Option<[u8]> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_bytes()?)
+    }
+    .None
+}
+
+/// Borrow sequence items of `tag`, or `.None` if absent.
+pub fn DicomDataset.get_sequence(ds: DicomDataset, tag: Tag) -> Option<[DicomDataset]> fails { DicomError } {
+    if ds.get(tag) is .Some(el) {
+        return .Some(el.as_sequence()?)
+    }
+    .None
+}
+
+/// Insert or replace an element in the dataset.
+pub fn DicomDataset.put_element(mut ds: DicomDataset, move elem: DicomElement) {
+    let target: Tag = elem.tag
+    if ds.index_of(target) is .Some(idx) {
+        ds.elements[idx] = move elem
+        return ()
+    }
+    ds.elements.push(move elem)
+}
+
+/// Insert or replace a string element.
+pub fn DicomDataset.put_str(mut ds: DicomDataset, tag: Tag, vr: Vr, text: str) {
+    ds.put_element(move DicomElement.from_str(tag, vr, text))
+}
+
+/// Insert or replace a `u16` element.
+pub fn DicomDataset.put_u16(mut ds: DicomDataset, tag: Tag, vr: Vr, val: u16) {
+    ds.put_element(move DicomElement.from_u16(tag, vr, val))
+}
+
+/// Insert or replace an `i16` element.
+pub fn DicomDataset.put_i16(mut ds: DicomDataset, tag: Tag, val: i16) {
+    ds.put_element(move DicomElement.from_i16(tag, val))
+}
+
+/// Insert or replace a `u32` element.
+pub fn DicomDataset.put_u32(mut ds: DicomDataset, tag: Tag, vr: Vr, val: u32) {
+    ds.put_element(move DicomElement.from_u32(tag, vr, val))
+}
+
+/// Insert or replace an `i32` element.
+pub fn DicomDataset.put_i32(mut ds: DicomDataset, tag: Tag, val: i32) {
+    ds.put_element(move DicomElement.from_i32(tag, val))
+}
+
+/// Insert or replace an `f32` element.
+pub fn DicomDataset.put_f32(mut ds: DicomDataset, tag: Tag, vr: Vr, val: f32) {
+    ds.put_element(move DicomElement.from_f32(tag, vr, val))
+}
+
+/// Insert or replace an `f64` element.
+pub fn DicomDataset.put_f64(mut ds: DicomDataset, tag: Tag, vr: Vr, val: f64) {
+    ds.put_element(move DicomElement.from_f64(tag, vr, val))
+}
+
+/// Insert or replace a raw-bytes element.
+pub fn DicomDataset.put_bytes(mut ds: DicomDataset, tag: Tag, vr: Vr, raw: [u8]) {
+    ds.put_element(move DicomElement.from_bytes(tag, vr, ds.byte_order, raw))
+}
+
+/// Insert or replace a `SQ` sequence element.
+pub fn DicomDataset.put_sequence(mut ds: DicomDataset, tag: Tag, move items: Vec<DicomDataset>) {
+    ds.put_element(move DicomElement.from_sequence(tag, move items))
+}
+
+/// Remove an element by `Tag`. Returns `true` if the tag was present.
+pub fn DicomDataset.remove_element(mut ds: DicomDataset, tag: Tag) -> bool {
+    let idx_opt: Option<u64> = ds.index_of(tag)
+    if idx_opt is .Some(idx) {
+        let kept: Vec<DicomElement> = Vec.with_capacity<DicomElement>(ds.elements.len() - 1u64)
+        let old: Vec<DicomElement> = std.mem.replace(mut ds.elements, move kept)
+        let i: u64 = 0u64
+        for el in move old {
+            if i != idx {
+                ds.elements.push(move el)
+            }
+            i = i + 1u64
+        }
+        return true
+    }
+    false
+}

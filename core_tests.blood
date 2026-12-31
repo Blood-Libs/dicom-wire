@@ -1,0 +1,240 @@
+/// Unit tests for core DICOM PS3.5 / PS3.10 primitives:
+/// - All 34 official VRs (encoding, decoding, 13 long vs 21 short Explicit VR, padding rules)
+/// - Tags (formatting, parsing, private/creator/meta/delimiter/group-length classification)
+/// - Standard PS3.6 dictionary lookup and Implicit VR resolution
+/// - Transfer Syntax UID resolution and classification
+/// - Zero-allocation `@budget(max_heap_allocs: 0)` verification for `DicomReader`
+namespace dicom_wire
+
+priv fn all_vrs() -> Vec<Vr> {
+    [
+        .AE, .AS, .AT, .CS, .DA, .DS, .DT, .FL, .FD, .IS, .LO, .LT,
+        .OB, .OD, .OF, .OL, .OV, .OW, .PN, .SH, .SL, .SQ, .SS, .ST,
+        .SV, .TM, .UC, .UI, .UL, .UN, .UR, .US, .UT, .UV,
+    ]
+}
+
+test "all_34_vrs_roundtrip_and_classification" {
+    let vrs: Vec<Vr> = all_vrs()
+    assert vrs.len() == 34u64
+
+    let long_count: u64 = 0u64
+    let short_count: u64 = 0u64
+    let str_count: u64 = 0u64
+    let space_pad_count: u64 = 0u64
+    let zero_pad_count: u64 = 0u64
+
+    let i: u64 = 0u64
+    while i < vrs.len() {
+        let vr: Vr = vrs[i]
+        let (b0, b1): (u8, u8) = vr.to_bytes()
+        assert Vr.from_bytes(b0, b1) == .Some(vr)
+
+        let name: str = vr.as_str()
+        let nb: [u8] = name
+        assert nb.len() == 2u64
+        assert nb[0u64] == b0
+        assert nb[1u64] == b1
+
+        if vr.is_long_explicit_vr() {
+            long_count = long_count + 1u64
+        } else {
+            short_count = short_count + 1u64
+        }
+
+        if vr.is_string() {
+            str_count = str_count + 1u64
+        }
+
+        let pad: u8 = vr.padding_byte()
+        if pad == 0x20u8 {
+            space_pad_count = space_pad_count + 1u64
+        } else if pad == 0x00u8 {
+            zero_pad_count = zero_pad_count + 1u64
+        } else {
+            assert false
+        }
+        i = i + 1u64
+    }
+
+    // PS3.5 Table 7.1-1: exactly 13 long Explicit VRs and 21 short Explicit VRs.
+    assert long_count == 13u64
+    assert short_count == 21u64
+    // 17 text VRs (16 space-padded + UI zero-padded) and 17 binary/SQ VRs (all zero-padded).
+    assert str_count == 17u64
+    assert space_pad_count == 16u64
+    assert zero_pad_count == 18u64
+
+    // Spot-check exact 13 long VRs.
+    assert Vr.is_long_explicit_vr(.OB)
+    assert Vr.is_long_explicit_vr(.OD)
+    assert Vr.is_long_explicit_vr(.OF)
+    assert Vr.is_long_explicit_vr(.OL)
+    assert Vr.is_long_explicit_vr(.OV)
+    assert Vr.is_long_explicit_vr(.OW)
+    assert Vr.is_long_explicit_vr(.SQ)
+    assert Vr.is_long_explicit_vr(.SV)
+    assert Vr.is_long_explicit_vr(.UC)
+    assert Vr.is_long_explicit_vr(.UN)
+    assert Vr.is_long_explicit_vr(.UR)
+    assert Vr.is_long_explicit_vr(.UT)
+    assert Vr.is_long_explicit_vr(.UV)
+
+    // UI pads with 0x00, PN/CS/LO pad with 0x20.
+    assert Vr.padding_byte(.UI) == 0x00u8
+    assert Vr.padding_byte(.OB) == 0x00u8
+    assert Vr.padding_byte(.PN) == 0x20u8
+    assert Vr.padding_byte(.CS) == 0x20u8
+    assert Vr.padding_byte(.LO) == 0x20u8
+
+    // Single-valued text VRs do not split on '\'.
+    assert !Vr.is_multi_string(.LT)
+    assert !Vr.is_multi_string(.ST)
+    assert !Vr.is_multi_string(.UR)
+    assert !Vr.is_multi_string(.UT)
+    assert Vr.is_multi_string(.CS)
+    assert Vr.is_multi_string(.DS)
+    assert Vr.is_multi_string(.PN)
+
+    // Invalid VR codes return None.
+    assert Vr.from_bytes(90u8, 90u8) == .None
+    assert Vr.from_bytes(97u8, 101u8) == .None // lowercase "ae"
+    assert Vr.from_bytes(0u8, 0u8) == .None
+}
+
+test "tag_format_parse_and_predicates" {
+    let t: Tag = Tag.new(0x0010u16, 0x0010u16)
+    assert t.format() == "(0010,0010)"
+    assert t.to_u32() == 0x0010_0010u32
+    assert Tag.from_u32(0x7FE0_0010u32) == TAG_PIXEL_DATA
+    assert TAG_PIXEL_DATA.format() == "(7FE0,0010)"
+
+    assert Tag.parse("(0010,0010)")? == t
+    assert Tag.parse("(7fe0,0010)")? == TAG_PIXEL_DATA
+    assert Tag.parse("0028,0010")? == TAG_ROWS
+    assert Tag.parse("00020010")? == TAG_TRANSFER_SYNTAX_UID
+
+    let bad1 = try Tag.parse("(0010:0010)")
+    assert bad1 == .Err(.InvalidTagFormat)
+
+    let bad2 = try Tag.parse("0010,001G")
+    assert bad2 == .Err(.InvalidTagFormat)
+
+    let bad3 = try Tag.parse("123")
+    assert bad3 == .Err(.InvalidTagFormat)
+
+    assert TAG_TRANSFER_SYNTAX_UID.is_file_meta()
+    assert !TAG_PATIENT_NAME.is_file_meta()
+    assert TAG_FILE_META_INFORMATION_GROUP_LENGTH.is_group_length()
+    assert TAG_ITEM.is_delimiter()
+    assert TAG_ITEM_DELIMITATION.is_delimiter()
+    assert TAG_SEQUENCE_DELIMITATION.is_delimiter()
+
+    let priv_creator: Tag = Tag.new(0x0009u16, 0x0010u16)
+    let priv_data: Tag = Tag.new(0x0009u16, 0x1001u16)
+    assert priv_creator.is_private()
+    assert priv_creator.is_private_creator()
+    assert priv_data.is_private()
+    assert !priv_data.is_private_creator()
+    assert !TAG_PATIENT_NAME.is_private()
+}
+
+test "dictionary_and_transfer_syntax_lookup" {
+    let .Some(pn) = lookup_tag(TAG_PATIENT_NAME) else {
+        assert false
+        return ()
+    }
+    assert pn.vr == .PN
+    assert pn.keyword == "PatientName"
+    assert lookup_keyword("PatientName") == .Some(TAG_PATIENT_NAME)
+    assert lookup_keyword("PixelData") == .Some(TAG_PIXEL_DATA)
+    assert lookup_keyword("NoSuchTag") == .None
+
+    // Implicit VR special rules.
+    assert lookup_vr(TAG_PIXEL_DATA) == .OW
+    assert lookup_vr(Tag.new(0x6000u16, 0x3000u16)) == .OW
+    assert lookup_vr(Tag.new(0x6002u16, 0x3000u16)) == .OW
+    assert lookup_vr(Tag.new(0x0008u16, 0x0000u16)) == .UL
+    assert lookup_vr(Tag.new(0x0009u16, 0x0010u16)) == .LO
+    assert lookup_vr(Tag.new(0x0009u16, 0x1001u16)) == .UN
+
+    // Transfer Syntax resolution with null/space padding.
+    assert TransferSyntax.from_uid("1.2.840.10008.1.2") == .Some(.ImplicitVrLittleEndian)
+    assert TransferSyntax.from_uid("1.2.840.10008.1.2.1") == .Some(.ExplicitVrLittleEndian)
+    assert TransferSyntax.from_uid("1.2.840.10008.1.2.2") == .Some(.ExplicitVrBigEndian)
+    assert TransferSyntax.from_uid_bytes(b"1.2.840.10008.1.2.1\0") == .Some(.ExplicitVrLittleEndian)
+    assert TransferSyntax.from_uid_bytes(b"1.2.840.10008.1.2.4.50 ") == .Some(.JpegBaseline)
+    assert TransferSyntax.from_uid("1.2.840.10008.1.2.4.90") == .Some(.Jpeg2000Lossless)
+    assert TransferSyntax.from_uid("1.2.840.10008.1.2.5") == .Some(.RleLossless)
+    assert TransferSyntax.from_uid("1.2.840.10008.1.2.1.99") == .Some(.DeflatedExplicitVrLittleEndian)
+    assert TransferSyntax.from_uid("1.2.840.10008.1.2.4.999") == .Some(.OtherEncapsulatedExplicitLe)
+    assert TransferSyntax.from_uid("9.9.9.9") == .None
+
+    assert !TransferSyntax.is_explicit_vr(.ImplicitVrLittleEndian)
+    assert TransferSyntax.is_explicit_vr(.ExplicitVrLittleEndian)
+    assert TransferSyntax.is_explicit_vr(.ExplicitVrBigEndian)
+    assert TransferSyntax.byte_order(.ExplicitVrBigEndian) == .BigEndian
+    assert TransferSyntax.byte_order(.ExplicitVrLittleEndian) == .LittleEndian
+    assert TransferSyntax.is_compressed(.JpegBaseline)
+    assert TransferSyntax.is_encapsulated(.Jpeg2000Lossless)
+    assert !TransferSyntax.is_compressed(.ExplicitVrLittleEndian)
+    assert TransferSyntax.is_deflated(.DeflatedExplicitVrLittleEndian)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_and_skip(data: [u8]) -> u64 fails { DicomError } {
+    let r: DicomReader = DicomReader.new(data, .ExplicitVrLittleEndian)
+    let count: u64 = 0u64
+    let sum_tags: u64 = 0u64
+    while true {
+        let .Some(hdr) = r.next_header()? else {
+            break
+        }
+        count = count + 1u64
+        sum_tags = sum_tags + hdr.tag.to_u32().to_u64()
+        r.skip_element(hdr)?
+    }
+    (count << 32u64) ^ sum_tags
+}
+
+test "dicom_reader_zero_heap_allocations_header_scan_and_sq_skip" {
+    // Build a raw Explicit VR LE stream containing:
+    // 1. Short VR: (0010,0010) PN "Doe^John" (8B)
+    // 2. Long VR:  (0028,2000) OB [0xAA, 0xBB, 0xCC, 0xDD] (4B)
+    // 3. Undefined SQ: (0008,1140) SQ 0xFFFFFFFF -> 1 undefined item containing (0008,1150) UI "1.2.3\0"
+    // 4. Encapsulated PixelData: (7FE0,0010) OB 0xFFFFFFFF -> empty BOT + 1 fragment [1,2,3,4] + SeqDelim
+    let raw: [u8] = [
+        // (0010,0010) PN len=8 "Doe^John"
+        0x10u8, 0x00u8, 0x10u8, 0x00u8, 80u8, 78u8, 0x08u8, 0x00u8,
+        68u8, 111u8, 101u8, 94u8, 74u8, 111u8, 104u8, 110u8,
+        // (0028,2000) OB reserved=0 len=4 [0xAA, 0xBB, 0xCC, 0xDD]
+        0x28u8, 0x00u8, 0x00u8, 0x20u8, 79u8, 66u8, 0x00u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8,
+        0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8,
+        // (0008,1140) SQ reserved=0 len=UNDEFINED
+        0x08u8, 0x00u8, 0x40u8, 0x11u8, 83u8, 81u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        // Item (FFFE,E000) len=UNDEFINED
+        0xFEu8, 0xFFu8, 0x00u8, 0xE0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        //   (0008,1150) UI len=6 "1.2.3\0"
+        0x08u8, 0x00u8, 0x50u8, 0x11u8, 85u8, 73u8, 0x06u8, 0x00u8,
+        49u8, 46u8, 50u8, 46u8, 51u8, 0x00u8,
+        // ItemDelim (FFFE,E00D) len=0
+        0xFEu8, 0xFFu8, 0x0Du8, 0xE0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // SeqDelim (FFFE,E0DD) len=0
+        0xFEu8, 0xFFu8, 0xDDu8, 0xE0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // (7FE0,0010) OB reserved=0 len=UNDEFINED
+        0xE0u8, 0x7Fu8, 0x10u8, 0x00u8, 79u8, 66u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        // BOT Item (FFFE,E000) len=0
+        0xFEu8, 0xFFu8, 0x00u8, 0xE0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        // Fragment Item (FFFE,E000) len=4 [1,2,3,4]
+        0xFEu8, 0xFFu8, 0x00u8, 0xE0u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x02u8, 0x03u8, 0x04u8,
+        // SeqDelim (FFFE,E0DD) len=0
+        0xFEu8, 0xFFu8, 0xDDu8, 0xE0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let res: u64 = zero_alloc_scan_and_skip(raw)?
+    let expected_sum: u64 = TAG_PATIENT_NAME.to_u32().to_u64()
+        + TAG_ICC_PROFILE.to_u32().to_u64()
+        + TAG_REFERENCED_IMAGE_SEQUENCE.to_u32().to_u64()
+        + TAG_PIXEL_DATA.to_u32().to_u64()
+    assert res == ((4u64 << 32u64) ^ expected_sum)
+}

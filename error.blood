@@ -1,0 +1,42 @@
+/// Error taxonomy for DICOM PS3.5 / PS3.10 binary scanning, parsing, typed access, and writing.
+///
+/// Every variant is `@derive(Copy, Eq, Show)` and performs zero heap allocation so streaming
+/// readers and `@budget(max_heap_allocs: 0)` verification tests remain allocation-free even on
+/// malformed inputs.
+namespace dicom_wire
+
+/// Errors produced while scanning, parsing, accessing, or encoding DICOM binary data.
+@derive(Copy, Eq, Show)
+pub enum DicomError {
+    /// Input ended before the expected number of bytes could be read.
+    UnexpectedEof { offset: u64, needed: u64 }
+    /// Missing or invalid `"DICM"` magic prefix after the 128-byte PS3.10 preamble.
+    InvalidMagic { offset: u64 }
+    /// Unrecognized two-byte Explicit Value Representation code.
+    InvalidVr { offset: u64, b0: u8, b1: u8 }
+    /// Malformed or unexpected element/item length (e.g. undefined length where prohibited,
+    /// non-zero delimiter length, or length not aligned to the VR word width).
+    InvalidLength { offset: u64, length: u32 }
+    /// Nested sequence (`SQ`) depth exceeded the configured safety ceiling (`MAX_DEPTH`).
+    MaxDepthExceeded { offset: u64, max_depth: u32 }
+    /// Unexpected delimiter tag or missing `(FFFE,E00D)` / `(FFFE,E0DD)` terminator.
+    InvalidDelimiter { offset: u64, group: u16, element: u16 }
+    /// Malformed File Meta Information Group (`0002`) header or element.
+    InvalidFileMeta { offset: u64, group: u16, element: u16 }
+    /// Required Transfer Syntax UID `(0002,0010)` was not found in File Meta Information.
+    MissingTransferSyntax
+    /// Transfer Syntax UID is unsupported by the parser/writer (e.g. Deflated dataset compression).
+    UnsupportedTransferSyntax { offset: u64 }
+    /// Textual DICOM tag failed to parse (`(GGGG,EEEE)`, `GGGG,EEEE`, or `GGGGEEEE`).
+    InvalidTagFormat
+    /// Typed accessor invoked on an element whose value kind, VR, or byte size is incompatible.
+    InvalidValueType { tag_group: u16, tag_element: u16 }
+    /// Textual numeric VR (`IS` or `DS`) contained non-numeric or out-of-range text.
+    InvalidNumericText { tag_group: u16, tag_element: u16 }
+    /// Byte sequence could not be decoded as valid UTF-8 text.
+    InvalidUtf8 { offset: u64 }
+    /// Value length exceeds the 16-bit or 32-bit wire field capacity during serialization.
+    LengthOverflow { length: u64 }
+    /// Total decoded element count exceeded the safety cap in `ParseOptions`.
+    ElementLimitExceeded { max_elements: u64 }
+}

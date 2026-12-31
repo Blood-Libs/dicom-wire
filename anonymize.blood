@@ -1,0 +1,145 @@
+/// Basic DICOM PHI (Protected Health Information) de-identification / anonymization.
+///
+/// Clears or replaces standard identifying attributes (`PatientName`, `PatientID`,
+/// `PatientBirthDate`, `PatientBirthTime`, `PatientAddress`, `OtherPatientIDs`, `PatientComments`,
+/// `InstitutionName`, `InstitutionAddress`, `InstitutionalDepartmentName`,
+/// `ReferringPhysicianName`, `PerformingPhysicianName`, `OperatorsName`, `AccessionNumber`,
+/// `StationName`, `DeviceSerialNumber`) recursively through nested `SQ` sequences while
+/// preserving all clinical geometry, imaging parameters, and Pixel Data intact.
+namespace dicom_wire
+
+/// Configuration for `anonymize_dataset_with`.
+pub struct AnonymizeOptions {
+    /// Replacement text for `(0010,0010)` `PatientName` (default `"ANONYMIZED"`).
+    pub patient_name: str
+    /// Replacement text for `(0010,0020)` `PatientID` (default `"ANON"`).
+    pub patient_id: str
+    /// When `true`, strip all private tags (`group % 2 == 1`).
+    pub remove_private_tags: bool
+    /// When `true`, recursively anonymize nested `SQ` sequence items.
+    pub recurse_sequences: bool
+}
+
+/// Default PHI anonymization options (preserves private tags, recurses into sequences).
+pub fn AnonymizeOptions.default() -> AnonymizeOptions {
+    AnonymizeOptions {
+        patient_name: "ANONYMIZED",
+        patient_id: "ANON",
+        remove_private_tags: false,
+        recurse_sequences: true,
+    }
+}
+
+/// True iff `tag` is a standard PHI attribute cleared by the basic profile.
+pub fn is_phi_clear_tag(tag: Tag) -> bool {
+    tag == TAG_PATIENT_BIRTH_DATE
+        || tag == TAG_PATIENT_BIRTH_TIME
+        || tag == TAG_PATIENT_ADDRESS
+        || tag == TAG_OTHER_PATIENT_IDS
+        || tag == TAG_PATIENT_COMMENTS
+        || tag == TAG_ISSUER_OF_PATIENT_ID
+        || tag == TAG_ETHNIC_GROUP
+        || tag == TAG_INSTITUTION_NAME
+        || tag == TAG_INSTITUTION_ADDRESS
+        || tag == TAG_INSTITUTIONAL_DEPARTMENT_NAME
+        || tag == TAG_REFERRING_PHYSICIAN_NAME
+        || tag == TAG_PERFORMING_PHYSICIAN_NAME
+        || tag == TAG_OPERATORS_NAME
+        || tag == TAG_ACCESSION_NUMBER
+        || tag == TAG_STATION_NAME
+        || tag == TAG_DEVICE_SERIAL_NUMBER
+}
+
+/// Anonymize PHI tags in `ds` in place using default `AnonymizeOptions`.
+pub fn anonymize_dataset(mut ds: DicomDataset) {
+    anonymize_dataset_with(mut ds, AnonymizeOptions.default())
+}
+
+/// Anonymize PHI tags in `ds` in place according to `opts`.
+pub fn anonymize_dataset_with(mut ds: DicomDataset, opts: AnonymizeOptions) {
+    let old: Vec<DicomElement> = std.mem.replace(
+        mut ds.elements,
+        move Vec.with_capacity<DicomElement>(ds.elements.len()),
+    )
+    for el in move old {
+        if opts.remove_private_tags && el.tag.is_private() {
+            // Drop private data element.
+        } else if el.tag == TAG_PATIENT_NAME {
+            let bs: [u8] = opts.patient_name
+            let rep: DicomElement = DicomElement {
+                tag: el.tag,
+                vr: el.vr,
+                length: bs.len().to_u32(),
+                byte_order: el.byte_order,
+                value: .Bytes(move copy_slice_to_vec(bs)),
+            }
+            ds.elements.push(move rep)
+        } else if el.tag == TAG_PATIENT_ID {
+            let bs: [u8] = opts.patient_id
+            let rep: DicomElement = DicomElement {
+                tag: el.tag,
+                vr: el.vr,
+                length: bs.len().to_u32(),
+                byte_order: el.byte_order,
+                value: .Bytes(move copy_slice_to_vec(bs)),
+            }
+            ds.elements.push(move rep)
+        } else if is_phi_clear_tag(el.tag) {
+            let cleared: DicomElement = DicomElement {
+                tag: el.tag,
+                vr: el.vr,
+                length: 0u32,
+                byte_order: el.byte_order,
+                value: .Bytes(move Vec.new<u8>()),
+            }
+            ds.elements.push(move cleared)
+        } else if opts.recurse_sequences {
+            let tag: Tag = el.tag
+            let vr: Vr = el.vr
+            let length: u32 = el.length
+            let bo: ByteOrder = el.byte_order
+            match el.value {
+                .Sequence(items) => {
+                    let new_items: Vec<DicomDataset> = Vec.with_capacity<DicomDataset>(items.len())
+                    for item in move items {
+                        let sub: DicomDataset = item
+                        anonymize_dataset_with(mut sub, opts)
+                        new_items.push(move sub)
+                    }
+                    ds.elements.push(move DicomElement {
+                        tag,
+                        vr,
+                        length,
+                        byte_order: bo,
+                        value: .Sequence(move new_items),
+                    })
+                },
+                other => {
+                    ds.elements.push(move DicomElement {
+                        tag,
+                        vr,
+                        length,
+                        byte_order: bo,
+                        value: move other,
+                    })
+                },
+            }
+        } else {
+            ds.elements.push(move el)
+        }
+    }
+}
+
+/// Anonymize PHI tags in a `DicomFile` (clears optional AE titles in File Meta and anonymizes the
+/// root dataset and all nested sequences).
+pub fn anonymize_file(mut file: DicomFile) {
+    anonymize_file_with(mut file, AnonymizeOptions.default())
+}
+
+/// Anonymize PHI tags in a `DicomFile` with explicit `AnonymizeOptions`.
+pub fn anonymize_file_with(mut file: DicomFile, opts: AnonymizeOptions) {
+    file.meta.source_ae_title = .None
+    file.meta.sending_ae_title = .None
+    file.meta.receiving_ae_title = .None
+    anonymize_dataset_with(mut file.dataset, opts)
+}

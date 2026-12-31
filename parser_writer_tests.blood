@@ -1,0 +1,798 @@
+/// Comprehensive parser, writer, round-trip, sequence, encapsulated pixel data,
+/// PHI anonymization, and error-handling tests for `dicom_wire`.
+namespace dicom_wire
+
+priv fn build_sample_file(ts: TransferSyntax) -> DicomFile {
+    let meta: FileMetaInfo = FileMetaInfo.new(
+        "1.2.840.10008.5.1.4.1.1.2",
+        "1.2.826.0.1.3680043.10.119.1001",
+        ts,
+    )
+    meta.source_ae_title = .Some("SCANNER_CT1")
+
+    let ds: DicomDataset = DicomDataset.new()
+    ds.put_str(TAG_SPECIFIC_CHARACTER_SET, .CS, "ISO_IR 100")
+    ds.put_str(TAG_IMAGE_TYPE, .CS, "ORIGINAL\\PRIMARY\\AXIAL")
+    ds.put_str(TAG_SOP_CLASS_UID, .UI, "1.2.840.10008.5.1.4.1.1.2")
+    ds.put_str(TAG_SOP_INSTANCE_UID, .UI, "1.2.826.0.1.3680043.10.119.1001")
+    ds.put_str(TAG_STUDY_DATE, .DA, "20261231")
+    ds.put_str(TAG_STUDY_TIME, .TM, "083015")
+    ds.put_str(TAG_ACCESSION_NUMBER, .SH, "ACC-99812")
+    ds.put_str(TAG_MODALITY, .CS, "CT")
+    ds.put_str(TAG_MANUFACTURER, .LO, "BloodMed Imaging")
+    ds.put_str(TAG_INSTITUTION_NAME, .LO, "General Hospital")
+    ds.put_str(TAG_REFERRING_PHYSICIAN_NAME, .PN, "House^Gregory")
+    ds.put_str(TAG_PATIENT_NAME, .PN, "Silva^Maria^Clara")
+    ds.put_str(TAG_PATIENT_ID, .LO, "PAT-774411")
+    ds.put_str(TAG_PATIENT_BIRTH_DATE, .DA, "19850412")
+    ds.put_str(TAG_PATIENT_SEX, .CS, "F")
+    ds.put_str(TAG_PATIENT_AGE, .AS, "041Y")
+    ds.put_str(TAG_PATIENT_WEIGHT, .DS, "64.5")
+    ds.put_f32(TAG_EXAMINED_BODY_THICKNESS, .FL, 24.25f32)
+    ds.put_u32(TAG_REGION_FLAGS, .UL, 0x0001_0003u32)
+    ds.put_i32(TAG_REFERENCE_PIXEL_X0, -4200i32)
+    ds.put_str(TAG_STUDY_INSTANCE_UID, .UI, "1.2.826.0.1.3680043.10.119.100")
+    ds.put_str(TAG_SERIES_INSTANCE_UID, .UI, "1.2.826.0.1.3680043.10.119.101")
+    ds.put_str(TAG_INSTANCE_NUMBER, .IS, "17")
+    ds.put_str(TAG_IMAGE_POSITION_PATIENT, .DS, "-125.5\\-130.0\\42.25")
+    ds.put_u16(TAG_SAMPLES_PER_PIXEL, .US, 1u16)
+    ds.put_str(TAG_PHOTOMETRIC_INTERPRETATION, .CS, "MONOCHROME2")
+    ds.put_u16(TAG_ROWS, .US, 4u16)
+    ds.put_u16(TAG_COLUMNS, .US, 4u16)
+    ds.put_u16(TAG_BITS_ALLOCATED, .US, 16u16)
+    ds.put_u16(TAG_BITS_STORED, .US, 12u16)
+    ds.put_u16(TAG_HIGH_BIT, .US, 11u16)
+    ds.put_u16(TAG_PIXEL_REPRESENTATION, .US, 0u16)
+    ds.put_bytes(TAG_ICC_PROFILE, .OB, [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8])
+    ds.put_i16(TAG_VERTICES_OF_THE_REGION, -1234i16)
+    ds.put_f64(TAG_REAL_WORLD_VALUE_INTERCEPT, .FD, -1024.0f64)
+    ds.put_f64(TAG_REAL_WORLD_VALUE_SLOPE, .FD, 1.0f64)
+    ds.put_element(move DicomElement.from_tag(TAG_SELECTOR_ATTRIBUTE, TAG_PIXEL_DATA))
+
+    // Nested sequence (2 levels deep): AnatomicRegionSequence -> inner Code items + ReferencedImageSequence
+    let code_item: DicomDataset = DicomDataset.new()
+    code_item.put_str(TAG_CODE_VALUE, .SH, "T-D3000")
+    code_item.put_str(TAG_CODING_SCHEME_DESIGNATOR, .SH, "SRT")
+    code_item.put_str(TAG_CODE_MEANING, .LO, "Thorax")
+    let sub_ref: DicomDataset = DicomDataset.new()
+    sub_ref.put_str(TAG_REFERENCED_SOP_CLASS_UID, .UI, "1.2.840.10008.5.1.4.1.1.2")
+    sub_ref.put_str(TAG_REFERENCED_SOP_INSTANCE_UID, .UI, "1.2.826.0.1.3680043.10.119.999")
+    let sub_items: Vec<DicomDataset> = Vec.new<DicomDataset>()
+    sub_items.push(move sub_ref)
+    code_item.put_sequence(TAG_REFERENCED_IMAGE_SEQUENCE, move sub_items)
+
+    let anat_items: Vec<DicomDataset> = Vec.new<DicomDataset>()
+    anat_items.push(move code_item)
+    ds.put_sequence(TAG_ANATOMIC_REGION_SEQUENCE, move anat_items)
+
+    // 16 pixels (32 bytes OW)
+    let pix: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    let p: u16 = 0u16
+    while p < 16u16 {
+        pix.push_u16_le(100u16 + p * 17u16)
+        p = p + 1u16
+    }
+    ds.put_bytes(TAG_PIXEL_DATA, .OW, pix.view_of())
+
+    DicomFile.new(move meta, ts, move ds)
+}
+
+test "roundtrip_explicit_le_implicit_le_and_explicit_be_transcoding" {
+    let orig: DicomFile = build_sample_file(.ExplicitVrLittleEndian)
+
+    // 1. Write & parse Explicit VR Little Endian (defined SQ lengths).
+    let bytes_ele: Vec<u8> = write_dicom_file(orig)?
+    let f_ele: DicomFile = parse_dicom_file(bytes_ele.view_of())?
+    assert f_ele.transfer_syntax == .ExplicitVrLittleEndian
+    assert f_ele.meta.version == (0u8, 1u8)
+    assert f_ele.meta.group_length > 0u32
+    assert f_ele.meta.media_storage_sop_class_uid == "1.2.840.10008.5.1.4.1.1.2"
+    assert f_ele.meta.transfer_syntax_uid == UID_EXPLICIT_VR_LE
+    assert f_ele.meta.implementation_version_name == .Some("DICOM_WIRE_010")
+    assert f_ele.meta.source_ae_title == .Some("SCANNER_CT1")
+
+    assert f_ele.dataset.get_str(TAG_PATIENT_NAME)? == .Some("Silva^Maria^Clara")
+    assert f_ele.dataset.get_str(TAG_PATIENT_SEX)? == .Some("F")
+    assert f_ele.dataset.get_str(TAG_IMAGE_TYPE)? == .Some("ORIGINAL\\PRIMARY\\AXIAL")
+    let .Some(img_types) = f_ele.dataset.get_multi_str(TAG_IMAGE_TYPE)? else {
+        assert false
+        return ()
+    }
+    assert img_types.len() == 3u64
+    assert img_types[0u64] == "ORIGINAL"
+    assert img_types[1u64] == "PRIMARY"
+    assert img_types[2u64] == "AXIAL"
+
+    assert f_ele.dataset.get_is_i64(TAG_INSTANCE_NUMBER)? == .Some(17i64)
+    let .Some(wt) = f_ele.dataset.get_ds_f64(TAG_PATIENT_WEIGHT)? else {
+        assert false
+        return ()
+    }
+    assert wt == 64.5f64
+    let .Some(ipp_el) = f_ele.dataset.get(TAG_IMAGE_POSITION_PATIENT) else {
+        assert false
+        return ()
+    }
+    let ipp: Vec<f64> = ipp_el.as_ds_f64_vec()?
+    assert ipp.len() == 3u64
+    assert ipp[0u64] == -125.5f64
+    assert ipp[1u64] == -130.0f64
+    assert ipp[2u64] == 42.25f64
+
+    assert f_ele.dataset.get_u16(TAG_ROWS)? == .Some(4u16)
+    assert f_ele.dataset.get_i16(TAG_VERTICES_OF_THE_REGION)? == .Some(-1234i16)
+    assert f_ele.dataset.get_u32(TAG_REGION_FLAGS)? == .Some(0x0001_0003u32)
+    assert f_ele.dataset.get_i32(TAG_REFERENCE_PIXEL_X0)? == .Some(-4200i32)
+    assert f_ele.dataset.get_f32(TAG_EXAMINED_BODY_THICKNESS)? == .Some(24.25f32)
+    assert f_ele.dataset.get_f64(TAG_REAL_WORLD_VALUE_INTERCEPT)? == .Some(-1024.0f64)
+    // OB odd 5 bytes padded to 6 bytes with 0x00.
+    let .Some(icc) = f_ele.dataset.get_bytes(TAG_ICC_PROFILE)? else {
+        assert false
+        return ()
+    }
+    assert icc.len() == 6u64
+    assert icc[4u64] == 0x50u8
+    assert icc[5u64] == 0x00u8
+
+    // 2. Transcode to Explicit VR Big Endian with UNDEFINED SQ lengths!
+    let opts_undef: WriteOptions = WriteOptions {
+        undefined_sequence_lengths: true,
+        sort_tags: true,
+    }
+    let bytes_ebe: Vec<u8> = write_dicom_file_with_options(f_ele, .ExplicitVrBigEndian, opts_undef)?
+    let f_ebe: DicomFile = parse_dicom_file(bytes_ebe.view_of())?
+    assert f_ebe.transfer_syntax == .ExplicitVrBigEndian
+    assert f_ebe.dataset.byte_order == .BigEndian
+    assert f_ebe.dataset.get_str(TAG_PATIENT_NAME)? == .Some("Silva^Maria^Clara")
+    assert f_ebe.dataset.get_u16(TAG_ROWS)? == .Some(4u16)
+    assert f_ebe.dataset.get_i16(TAG_VERTICES_OF_THE_REGION)? == .Some(-1234i16)
+    assert f_ebe.dataset.get_u32(TAG_REGION_FLAGS)? == .Some(0x0001_0003u32)
+    assert f_ebe.dataset.get_i32(TAG_REFERENCE_PIXEL_X0)? == .Some(-4200i32)
+    assert f_ebe.dataset.get_f32(TAG_EXAMINED_BODY_THICKNESS)? == .Some(24.25f32)
+    assert f_ebe.dataset.get_f64(TAG_REAL_WORLD_VALUE_INTERCEPT)? == .Some(-1024.0f64)
+    let .Some(at_el) = f_ebe.dataset.get(TAG_SELECTOR_ATTRIBUTE) else {
+        assert false
+        return ()
+    }
+    assert at_el.as_at()? == TAG_PIXEL_DATA
+    // Verify OW pixel values survived LE -> BE byte-swap!
+    let .Some(px_be) = f_ebe.dataset.get(TAG_PIXEL_DATA) else {
+        assert false
+        return ()
+    }
+    let px_words: Vec<u16> = px_be.as_u16_vec()?
+    assert px_words.len() == 16u64
+    assert px_words[0u64] == 100u16
+    assert px_words[15u64] == 100u16 + 15u16 * 17u16
+
+    // Check 2-level nested sequence in Explicit VR BE (undefined lengths).
+    let .Some(anat_seq) = f_ebe.dataset.get_sequence(TAG_ANATOMIC_REGION_SEQUENCE)? else {
+        assert false
+        return ()
+    }
+    assert anat_seq.len() == 1u64
+    assert anat_seq[0u64].get_str(TAG_CODE_VALUE)? == .Some("T-D3000")
+    assert anat_seq[0u64].get_str(TAG_CODE_MEANING)? == .Some("Thorax")
+    let .Some(inner_seq) = anat_seq[0u64].get_sequence(TAG_REFERENCED_IMAGE_SEQUENCE)? else {
+        assert false
+        return ()
+    }
+    assert inner_seq.len() == 1u64
+    assert inner_seq[0u64].get_str(TAG_REFERENCED_SOP_INSTANCE_UID)? == .Some("1.2.826.0.1.3680043.10.119.999")
+
+    // 3. Transcode BE -> Implicit VR Little Endian (defined SQ lengths) and verify dictionary VR resolution.
+    let bytes_ile: Vec<u8> = write_dicom_file_with_ts(f_ebe, .ImplicitVrLittleEndian)?
+    let f_ile: DicomFile = parse_dicom_file(bytes_ile.view_of())?
+    assert f_ile.transfer_syntax == .ImplicitVrLittleEndian
+    assert f_ile.dataset.get_str(TAG_PATIENT_NAME)? == .Some("Silva^Maria^Clara")
+    assert f_ile.dataset.get_u16(TAG_ROWS)? == .Some(4u16)
+    assert f_ile.dataset.get_i16(TAG_VERTICES_OF_THE_REGION)? == .Some(-1234i16)
+    assert f_ile.dataset.get_u32(TAG_REGION_FLAGS)? == .Some(0x0001_0003u32)
+    assert f_ile.dataset.get_i32(TAG_REFERENCE_PIXEL_X0)? == .Some(-4200i32)
+    assert f_ile.dataset.get_f32(TAG_EXAMINED_BODY_THICKNESS)? == .Some(24.25f32)
+    assert f_ile.dataset.get_f64(TAG_REAL_WORLD_VALUE_INTERCEPT)? == .Some(-1024.0f64)
+    let .Some(px_ile) = f_ile.dataset.get(TAG_PIXEL_DATA) else {
+        assert false
+        return ()
+    }
+    assert px_ile.vr == .OW
+    let px_ile_words: Vec<u16> = px_ile.as_u16_vec()?
+    assert px_ile_words[0u64] == 100u16
+    assert px_ile_words[15u64] == 100u16 + 15u16 * 17u16
+}
+
+test "upstream_dicom_rs_file_meta_vector_and_no_group_length_fallback" {
+    // Ported directly from Enet4/dicom-rs object/src/meta.rs TEST_META_1 (group_length = 200),
+    // prefixed with 128-byte zero preamble + followed by 1 dataset element (0010,0010).
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(400u64)
+    let i: u64 = 0u64
+    while i < 128u64 {
+        buf.push_byte(0u8)
+        i = i + 1u64
+    }
+    let meta_raw: [u8] = [
+        68u8, 73u8, 67u8, 77u8, // "DICM"
+        // (0002,0000) UL 4 -> 200
+        0x02u8, 0x00u8, 0x00u8, 0x00u8, 85u8, 76u8, 0x04u8, 0x00u8, 0xC8u8, 0x00u8, 0x00u8, 0x00u8,
+        // (0002,0001) OB 00 00 len=2 [0, 1]
+        0x02u8, 0x00u8, 0x01u8, 0x00u8, 79u8, 66u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        // (0002,0002) UI len=26 "1.2.840.10008.5.1.4.1.1.1\0"
+        0x02u8, 0x00u8, 0x02u8, 0x00u8, 85u8, 73u8, 0x1Au8, 0x00u8,
+        0x31u8, 0x2Eu8, 0x32u8, 0x2Eu8, 0x38u8, 0x34u8, 0x30u8, 0x2Eu8, 0x31u8, 0x30u8, 0x30u8, 0x30u8, 0x38u8, 0x2Eu8,
+        0x35u8, 0x2Eu8, 0x31u8, 0x2Eu8, 0x34u8, 0x2Eu8, 0x31u8, 0x2Eu8, 0x31u8, 0x2Eu8, 0x31u8, 0x00u8,
+        // (0002,0003) UI len=56
+        0x02u8, 0x00u8, 0x03u8, 0x00u8, 85u8, 73u8, 0x38u8, 0x00u8,
+        0x31u8, 0x2Eu8, 0x32u8, 0x2Eu8, 0x33u8, 0x2Eu8, 0x34u8, 0x2Eu8, 0x35u8, 0x2Eu8, 0x31u8, 0x32u8, 0x33u8, 0x34u8,
+        0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x2Eu8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8,
+        0x30u8, 0x2Eu8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x2Eu8, 0x31u8, 0x32u8, 0x33u8, 0x34u8,
+        0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x2Eu8, 0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x00u8,
+        // (0002,0010) UI len=20 "1.2.840.10008.1.2.1\0"
+        0x02u8, 0x00u8, 0x10u8, 0x00u8, 85u8, 73u8, 0x14u8, 0x00u8,
+        0x31u8, 0x2Eu8, 0x32u8, 0x2Eu8, 0x38u8, 0x34u8, 0x30u8, 0x2Eu8, 0x31u8, 0x30u8, 0x30u8, 0x30u8, 0x38u8, 0x2Eu8,
+        0x31u8, 0x2Eu8, 0x32u8, 0x2Eu8, 0x31u8, 0x00u8,
+        // (0002,0012) UI len=20 "1.2.345.6.7890.1.234"
+        0x02u8, 0x00u8, 0x12u8, 0x00u8, 85u8, 73u8, 0x14u8, 0x00u8,
+        0x31u8, 0x2Eu8, 0x32u8, 0x2Eu8, 0x33u8, 0x34u8, 0x35u8, 0x2Eu8, 0x36u8, 0x2Eu8, 0x37u8, 0x38u8, 0x39u8, 0x30u8,
+        0x2Eu8, 0x31u8, 0x2Eu8, 0x32u8, 0x33u8, 0x34u8,
+        // (0002,0013) SH len=16 "RUSTY_DICOM_269 "
+        0x02u8, 0x00u8, 0x13u8, 0x00u8, 83u8, 72u8, 0x10u8, 0x00u8,
+        0x52u8, 0x55u8, 0x53u8, 0x54u8, 0x59u8, 0x5Fu8, 0x44u8, 0x49u8, 0x43u8, 0x4Fu8, 0x4Du8, 0x5Fu8, 0x32u8, 0x36u8,
+        0x39u8, 0x20u8,
+        // (0002,0016) AE len=0
+        0x02u8, 0x00u8, 0x16u8, 0x00u8, 65u8, 69u8, 0x00u8, 0x00u8,
+        // Dataset element: (0010,0010) PN len=8 "Doe^John"
+        0x10u8, 0x00u8, 0x10u8, 0x00u8, 80u8, 78u8, 0x08u8, 0x00u8,
+        68u8, 111u8, 101u8, 94u8, 74u8, 111u8, 104u8, 110u8,
+    ]
+    buf.push_bytes(meta_raw)
+
+    let parsed: DicomFile = parse_dicom_file(buf.view_of())?
+    assert parsed.meta.group_length == 200u32
+    assert parsed.meta.media_storage_sop_class_uid == "1.2.840.10008.5.1.4.1.1.1"
+    assert parsed.meta.media_storage_sop_instance_uid == "1.2.3.4.5.12345678.1234567890.1234567.123456789.1234567"
+    assert parsed.meta.transfer_syntax_uid == "1.2.840.10008.1.2.1"
+    assert parsed.meta.implementation_class_uid == "1.2.345.6.7890.1.234"
+    assert parsed.meta.implementation_version_name == .Some("RUSTY_DICOM_269")
+    assert parsed.meta.source_ae_title == .Some("")
+    assert parsed.dataset.get_str(TAG_PATIENT_NAME)? == .Some("Doe^John")
+
+    // Also test legacy file without (0002,0000) Group Length AND without 128B preamble (require_preamble=false).
+    let no_gl: [u8] = [
+        68u8, 73u8, 67u8, 77u8, // "DICM"
+        // (0002,0010) UI len=20 "1.2.840.10008.1.2.1\0"
+        0x02u8, 0x00u8, 0x10u8, 0x00u8, 85u8, 73u8, 0x14u8, 0x00u8,
+        0x31u8, 0x2Eu8, 0x32u8, 0x2Eu8, 0x38u8, 0x34u8, 0x30u8, 0x2Eu8, 0x31u8, 0x30u8, 0x30u8, 0x30u8, 0x38u8, 0x2Eu8,
+        0x31u8, 0x2Eu8, 0x32u8, 0x2Eu8, 0x31u8, 0x00u8,
+        // (0008,0060) CS len=2 "MR"
+        0x08u8, 0x00u8, 0x60u8, 0x00u8, 67u8, 83u8, 0x02u8, 0x00u8, 77u8, 82u8,
+    ]
+    let opts: ParseOptions = ParseOptions {
+        max_depth: MAX_DEPTH,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        require_preamble: false,
+        retain_meta_elements: true,
+    }
+    let legacy: DicomFile = parse_dicom_file_with_options(no_gl, opts)?
+    assert legacy.transfer_syntax == .ExplicitVrLittleEndian
+    assert legacy.meta.elements.len() == 1u64
+    assert legacy.dataset.get_str(TAG_MODALITY)? == .Some("MR")
+}
+
+test "all_34_vrs_encoded_and_decoded_in_explicit_le_and_be" {
+    let ds: DicomDataset = DicomDataset.new()
+    ds.put_str(Tag.new(0x0008u16, 0x0054u16), .AE, "PACS_A")
+    ds.put_str(TAG_PATIENT_AGE, .AS, "032Y")
+    ds.put_element(move DicomElement.from_tag(TAG_SELECTOR_ATTRIBUTE, TAG_LOSSY_IMAGE_COMPRESSION))
+    ds.put_str(TAG_PATIENT_SEX, .CS, "O")
+    ds.put_str(TAG_PATIENT_BIRTH_DATE, .DA, "19800101")
+    ds.put_str(TAG_PATIENT_SIZE, .DS, "1.75")
+    ds.put_str(TAG_INSTANCE_COERCION_DATETIME, .DT, "20261231235959")
+    ds.put_f32(TAG_EXAMINED_BODY_THICKNESS, .FL, 3.5f32)
+    ds.put_f64(TAG_REAL_WORLD_VALUE_SLOPE, .FD, 2.25f64)
+    ds.put_str(TAG_INSTANCE_NUMBER, .IS, "1234567")
+    ds.put_str(TAG_PATIENT_ID, .LO, "P12345")
+    ds.put_str(TAG_PATIENT_COMMENTS, .LT, "Line1\\StillSingle")
+    ds.put_bytes(TAG_RECORD_KEY, .OB, [0x12u8, 0x34u8])
+    ds.put_f64(TAG_DOUBLE_FLOAT_PIXEL_DATA, .OD, 6.25f64)
+    ds.put_f32(TAG_FLOAT_PIXEL_DATA, .OF, 1.25f32)
+    ds.put_u32(TAG_SELECTOR_OL_VALUE, .OL, 0x1234_5678u32)
+    ds.put_element(move DicomElement.from_u64(TAG_SELECTOR_OV_VALUE, .OV, 0x192A_3B4C_5D6E_7F80u64))
+    ds.put_u16(TAG_SELECTOR_OW_VALUE, .OW, 0x1234u16)
+    ds.put_str(TAG_PATIENT_NAME, .PN, "Doe^John")
+    ds.put_str(TAG_CODE_VALUE, .SH, "LBL")
+    ds.put_i32(TAG_REFERENCE_PIXEL_X0, -12345678i32)
+    let sq_item: DicomDataset = DicomDataset.new()
+    sq_item.put_str(TAG_CODE_MEANING, .LO, "Nested")
+    let sq_items: Vec<DicomDataset> = Vec.new<DicomDataset>()
+    sq_items.push(move sq_item)
+    ds.put_sequence(TAG_ANATOMIC_REGION_SEQUENCE, move sq_items)
+    ds.put_i16(TAG_VERTICES_OF_THE_REGION, -4567i16)
+    ds.put_str(TAG_COMMENTS_ON_PERFORMED_PROCEDURE_STEP, .ST, "No comment")
+    ds.put_element(move DicomElement.from_i64(TAG_SELECTOR_SV_VALUE, -123456789012345678i64))
+    ds.put_str(TAG_PATIENT_BIRTH_TIME, .TM, "123456")
+    ds.put_str(TAG_LONG_CODE_VALUE, .UC, "CODE_A\\CODE_B")
+    ds.put_str(TAG_SOP_CLASS_UID, .UI, "1.2.840.10008.5.1.4.1.1.1")
+    ds.put_u32(TAG_REGION_FLAGS, .UL, 1u32)
+    ds.put_bytes(Tag.new(0xC001u16, 0x1234u16), .UN, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+    ds.put_str(TAG_CODING_SCHEME_URL, .UR, "https://example.org/dicom")
+    ds.put_u16(TAG_ROWS, .US, 512u16)
+    ds.put_str(TAG_INSTRUCTION_DESCRIPTION, .UT, "Unlimited text block")
+    ds.put_element(move DicomElement.from_u64(TAG_SELECTOR_UV_VALUE, .UV, 0xFED0_CBA9_8765_4321u64))
+
+    assert ds.len() == 34u64
+
+    // Round-trip in Explicit LE.
+    let enc_le: Vec<u8> = write_dataset(ds, .ExplicitVrLittleEndian)?
+    let dec_le: DicomDataset = parse_dataset(enc_le.view_of(), .ExplicitVrLittleEndian)?
+    assert dec_le.len() == 34u64
+    assert dec_le.get_str(TAG_PATIENT_COMMENTS)? == .Some("Line1\\StillSingle")
+    assert dec_le.get_str(TAG_CODING_SCHEME_URL)? == .Some("https://example.org/dicom")
+    assert dec_le.get_str(TAG_INSTRUCTION_DESCRIPTION)? == .Some("Unlimited text block")
+    let .Some(sv_el) = dec_le.get(TAG_SELECTOR_SV_VALUE) else {
+        assert false
+        return ()
+    }
+    assert sv_el.as_i64()? == -123456789012345678i64
+    let .Some(uv_el) = dec_le.get(TAG_SELECTOR_UV_VALUE) else {
+        assert false
+        return ()
+    }
+    assert uv_el.as_u64()? == 0xFED0_CBA9_8765_4321u64
+    let .Some(ov_el) = dec_le.get(TAG_SELECTOR_OV_VALUE) else {
+        assert false
+        return ()
+    }
+    assert ov_el.as_u64()? == 0x192A_3B4C_5D6E_7F80u64
+
+    // Round-trip in Explicit BE.
+    let enc_be: Vec<u8> = write_dataset(dec_le, .ExplicitVrBigEndian)?
+    let dec_be: DicomDataset = parse_dataset(enc_be.view_of(), .ExplicitVrBigEndian)?
+    assert dec_be.len() == 34u64
+    assert dec_be.get_u16(TAG_ROWS)? == .Some(512u16)
+    assert dec_be.get_u16(TAG_SELECTOR_OW_VALUE)? == .Some(0x1234u16)
+    assert dec_be.get_u32(TAG_SELECTOR_OL_VALUE)? == .Some(0x1234_5678u32)
+    assert dec_be.get_f32(TAG_FLOAT_PIXEL_DATA)? == .Some(1.25f32)
+    assert dec_be.get_f64(TAG_DOUBLE_FLOAT_PIXEL_DATA)? == .Some(6.25f64)
+    let .Some(sv_be) = dec_be.get(TAG_SELECTOR_SV_VALUE) else {
+        assert false
+        return ()
+    }
+    assert sv_be.as_i64()? == -123456789012345678i64
+    let .Some(uv_be) = dec_be.get(TAG_SELECTOR_UV_VALUE) else {
+        assert false
+        return ()
+    }
+    assert uv_be.as_u64()? == 0xFED0_CBA9_8765_4321u64
+}
+
+test "encapsulated_pixel_data_bot_and_fragments_roundtrip" {
+    let meta: FileMetaInfo = FileMetaInfo.new(
+        "1.2.840.10008.5.1.4.1.1.7",
+        "1.2.826.0.1.3680043.10.119.2001",
+        .JpegBaseline,
+    )
+    let ds: DicomDataset = DicomDataset.new()
+    ds.put_str(TAG_MODALITY, .CS, "OT")
+    ds.put_u16(TAG_ROWS, .US, 64u16)
+    ds.put_u16(TAG_COLUMNS, .US, 64u16)
+
+    let enc: EncapsulatedPixelData = EncapsulatedPixelData.new()
+    enc.offset_table.push(0u32)
+    enc.offset_table.push(14u32)
+    enc.fragments.push(move copy_slice_to_vec([0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0x01u8, 0x02u8]))
+    // Odd-length fragment (5 bytes) should be padded to 6 bytes on wire.
+    enc.fragments.push(move copy_slice_to_vec([0xFFu8, 0xD8u8, 0xAAu8, 0xBBu8, 0xFFu8]))
+    ds.put_element(move DicomElement.from_encapsulated(move enc))
+
+    let file: DicomFile = DicomFile.new(move meta, .JpegBaseline, move ds)
+    let raw: Vec<u8> = write_dicom_file(file)?
+    let parsed: DicomFile = parse_dicom_file(raw.view_of())?
+
+    assert parsed.transfer_syntax == .JpegBaseline
+    assert parsed.transfer_syntax.is_compressed()
+    assert parsed.transfer_syntax.is_encapsulated()
+    let .Some(px) = parsed.dataset.get(TAG_PIXEL_DATA) else {
+        assert false
+        return ()
+    }
+    let .Some(p_enc) = px.as_encapsulated() else {
+        assert false
+        return ()
+    }
+    assert p_enc.offset_table.len() == 2u64
+    assert p_enc.offset_table[0u64] == 0u32
+    assert p_enc.offset_table[1u64] == 14u32
+    assert p_enc.fragments.len() == 2u64
+    assert p_enc.fragments[0u64].len() == 6u64
+    assert p_enc.fragments[1u64].len() == 6u64
+    assert p_enc.fragments[1u64][5u64] == 0x00u8
+    assert p_enc.total_fragment_bytes() == 12u64
+}
+
+test "anonymize_dataset_and_file_phi_and_nested_sequences" {
+    let file: DicomFile = build_sample_file(.ExplicitVrLittleEndian)
+    // Add a private tag and a nested item with PHI to verify recursion & optional private stripping.
+    file.dataset.put_bytes(Tag.new(0x0009u16, 0x0010u16), .LO, b"VENDOR_PRIV")
+    file.dataset.put_bytes(Tag.new(0x0009u16, 0x1001u16), .UN, [9u8, 8u8, 7u8, 6u8])
+
+    let req_item: DicomDataset = DicomDataset.new()
+    req_item.put_str(TAG_ACCESSION_NUMBER, .SH, "NESTED-ACC-77")
+    req_item.put_str(TAG_PATIENT_NAME, .PN, "Secret^Nested")
+    req_item.put_str(TAG_CODE_VALUE, .SH, "KEEP-ME")
+    let req_items: Vec<DicomDataset> = Vec.new<DicomDataset>()
+    req_items.push(move req_item)
+    file.dataset.put_sequence(TAG_REQUEST_ATTRIBUTES_SEQUENCE, move req_items)
+
+    let opts: AnonymizeOptions = AnonymizeOptions {
+        patient_name: "ANON^PATIENT",
+        patient_id: "ANON-0001",
+        remove_private_tags: true,
+        recurse_sequences: true,
+    }
+    anonymize_file_with(mut file, opts)
+
+    assert file.meta.source_ae_title == .None
+    assert file.dataset.get_str(TAG_PATIENT_NAME)? == .Some("ANON^PATIENT")
+    assert file.dataset.get_str(TAG_PATIENT_ID)? == .Some("ANON-0001")
+    assert file.dataset.get_str(TAG_PATIENT_BIRTH_DATE)? == .Some("")
+    assert file.dataset.get_str(TAG_INSTITUTION_NAME)? == .Some("")
+    assert file.dataset.get_str(TAG_REFERRING_PHYSICIAN_NAME)? == .Some("")
+    assert file.dataset.get_str(TAG_ACCESSION_NUMBER)? == .Some("")
+    // Non-PHI clinical attributes & pixel data remain intact.
+    assert file.dataset.get_str(TAG_MODALITY)? == .Some("CT")
+    assert file.dataset.get_u16(TAG_ROWS)? == .Some(4u16)
+    assert file.dataset.contains(TAG_PIXEL_DATA)
+    // Private tags stripped.
+    assert !file.dataset.contains(Tag.new(0x0009u16, 0x0010u16))
+    assert !file.dataset.contains(Tag.new(0x0009u16, 0x1001u16))
+    // Nested sequence PHI anonymized while non-PHI code preserved.
+    let .Some(req_seq) = file.dataset.get_sequence(TAG_REQUEST_ATTRIBUTES_SEQUENCE)? else {
+        assert false
+        return ()
+    }
+    assert req_seq.len() == 1u64
+    assert req_seq[0u64].get_str(TAG_PATIENT_NAME)? == .Some("ANON^PATIENT")
+    assert req_seq[0u64].get_str(TAG_ACCESSION_NUMBER)? == .Some("")
+    assert req_seq[0u64].get_str(TAG_CODE_VALUE)? == .Some("KEEP-ME")
+
+    // Re-serialize anonymized file and re-parse to prove structural integrity.
+    let out: Vec<u8> = write_dicom_file(file)?
+    let reparsed: DicomFile = parse_dicom_file(out.view_of())?
+    assert reparsed.dataset.get_str(TAG_PATIENT_NAME)? == .Some("ANON^PATIENT")
+    assert reparsed.dataset.get_u16(TAG_ROWS)? == .Some(4u16)
+}
+
+test "error_handling_truncation_bad_magic_bad_vr_depth_bomb_and_delimiters" {
+    // 1. Truncated preamble (< 132 bytes).
+    let r_short = try parse_dicom_file([0u8, 1u8, 2u8, 3u8])
+    assert r_short is .Err(.UnexpectedEof { .. })
+
+    // 2. Bad magic after 128-byte preamble.
+    let bad_magic_buf: Vec<u8> = Vec.filled<u8>(140u64, 0u8)
+    bad_magic_buf[128u64] = 88u8
+    let r_magic = try parse_dicom_file(bad_magic_buf.view_of())
+    assert r_magic is .Err(.InvalidMagic { offset: 128u64 })
+
+    // 3. Invalid Explicit VR code "ZZ".
+    let bad_vr: [u8] = [0x10u8, 0x00u8, 0x10u8, 0x00u8, 90u8, 90u8, 0x00u8, 0x00u8]
+    let r_vr = try parse_dataset(bad_vr, .ExplicitVrLittleEndian)
+    assert r_vr is .Err(.InvalidVr { offset: 4u64, b0: 90u8, b1: 90u8 })
+
+    // 4. Nested SQ bomb exceeding MAX_DEPTH = 64 (build 66 nested undefined SQs).
+    let bomb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    let d: u32 = 0u32
+    while d < 66u32 {
+        bomb.push_u16_le(0x0008u16)
+        bomb.push_u16_le(0x1140u16)
+        bomb.push_byte(83u8)
+        bomb.push_byte(81u8)
+        bomb.push_u16_le(0u16)
+        bomb.push_u32_le(UNDEFINED_LENGTH)
+        bomb.push_u16_le(0xFFFEu16)
+        bomb.push_u16_le(0xE000u16)
+        bomb.push_u32_le(UNDEFINED_LENGTH)
+        d = d + 1u32
+    }
+    let r_depth = try parse_dataset(bomb.view_of(), .ExplicitVrLittleEndian)
+    assert r_depth is .Err(.MaxDepthExceeded { max_depth: 64u32, .. })
+
+    // 5. Non-zero delimiter length on (FFFE,E0DD).
+    let bad_delim: [u8] = [
+        0x08u8, 0x00u8, 0x40u8, 0x11u8, 83u8, 81u8, 0x00u8, 0x00u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFEu8, 0xFFu8, 0xDDu8, 0xE0u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let r_delim = try parse_dataset(bad_delim, .ExplicitVrLittleEndian)
+    assert r_delim is .Err(.InvalidLength { length: 4u32, .. })
+
+    // 6. Truncated value body.
+    let trunc_val: [u8] = [0x10u8, 0x00u8, 0x10u8, 0x00u8, 80u8, 78u8, 0x10u8, 0x00u8, 65u8, 66u8]
+    let r_eof = try parse_dataset(trunc_val, .ExplicitVrLittleEndian)
+    assert r_eof is .Err(.UnexpectedEof { needed: 16u64, .. })
+
+    // 7. Invalid numeric text for IS / DS.
+    let bad_is: DicomElement = DicomElement.from_str(TAG_INSTANCE_NUMBER, .IS, "not-an-int")
+    let r_is = try bad_is.as_is_i64()
+    assert r_is is .Err(.InvalidNumericText { .. })
+
+    let bad_ds: DicomElement = DicomElement.from_str(TAG_SLICE_THICKNESS, .DS, "abc.def")
+    let r_ds = try bad_ds.as_ds_f64()
+    assert r_ds is .Err(.InvalidNumericText { .. })
+
+    // 8. Deflated transfer syntax explicitly rejected with UnsupportedTransferSyntax.
+    let r_deflate = try parse_dataset([], .DeflatedExplicitVrLittleEndian)
+    assert r_deflate is .Err(.UnsupportedTransferSyntax { .. })
+
+    // 9. Element limit cap protection.
+    let ds_many: DicomDataset = DicomDataset.new()
+    ds_many.put_u16(TAG_ROWS, .US, 10u16)
+    ds_many.put_u16(TAG_COLUMNS, .US, 10u16)
+    ds_many.put_u16(TAG_BITS_ALLOCATED, .US, 16u16)
+    let raw_many: Vec<u8> = write_dataset(ds_many, .ExplicitVrLittleEndian)?
+    let low_opts: ParseOptions = ParseOptions {
+        max_depth: MAX_DEPTH,
+        max_elements: 2u64,
+        require_preamble: true,
+        retain_meta_elements: false,
+    }
+    let r_cap = try parse_dataset_with_options(raw_many.view_of(), .ExplicitVrLittleEndian, low_opts)
+    assert r_cap is .Err(.ElementLimitExceeded { max_elements: 2u64 })
+}
+
+test "unsorted_dataset_canonical_tag_sorting_and_remove_element" {
+    let ds: DicomDataset = DicomDataset.new()
+    ds.put_u16(TAG_COLUMNS, .US, 256u16)
+    ds.put_str(TAG_MODALITY, .CS, "US")
+    ds.put_u16(TAG_ROWS, .US, 128u16)
+    ds.put_str(TAG_PATIENT_NAME, .PN, "Alpha^Beta")
+
+    assert ds.remove_element(TAG_PATIENT_NAME)
+    assert !ds.remove_element(TAG_PATIENT_NAME)
+    assert ds.len() == 3u64
+
+    let raw: Vec<u8> = write_dataset(ds, .ExplicitVrLittleEndian)?
+    let dec: DicomDataset = parse_dataset(raw.view_of(), .ExplicitVrLittleEndian)?
+    assert dec.len() == 3u64
+    // Must be sorted ascending: (0008,0060), (0028,0010), (0028,0011).
+    let .Some(e0) = dec.elements.get_view(0u64) else {
+        assert false
+        return ()
+    }
+    let .Some(e1) = dec.elements.get_view(1u64) else {
+        assert false
+        return ()
+    }
+    let .Some(e2) = dec.elements.get_view(2u64) else {
+        assert false
+        return ()
+    }
+    assert e0.tag == TAG_MODALITY
+    assert e1.tag == TAG_ROWS
+    assert e2.tag == TAG_COLUMNS
+}
+
+test "mixed_defined_and_undefined_sq_and_item_lengths" {
+    // 1. Defined-length SQ containing an undefined-length item (terminated by FFFE,E00D).
+    let raw1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    // Inner item body: (0008,0100) SH len=4 "C001" (12B) + (FFFE,E00D) len=0 (8B) = 20B
+    // Item header (FFFE,E000) len=UNDEFINED (8B) + 20B = 28B total SQ value length.
+    raw1.push_u16_le(0x0008u16)
+    raw1.push_u16_le(0x2218u16)
+    raw1.push_byte(83u8) // 'S'
+    raw1.push_byte(81u8) // 'Q'
+    raw1.push_u16_le(0u16)
+    raw1.push_u32_le(28u32)
+    raw1.push_u16_le(0xFFFEu16)
+    raw1.push_u16_le(0xE000u16)
+    raw1.push_u32_le(UNDEFINED_LENGTH)
+    raw1.push_u16_le(0x0008u16)
+    raw1.push_u16_le(0x0100u16)
+    raw1.push_byte(83u8)
+    raw1.push_byte(72u8)
+    raw1.push_u16_le(4u16)
+    raw1.push_str("C001")
+    raw1.push_u16_le(0xFFFEu16)
+    raw1.push_u16_le(0xE00Du16)
+    raw1.push_u32_le(0u32)
+
+    let ds1: DicomDataset = parse_dataset(raw1.view_of(), .ExplicitVrLittleEndian)?
+    let .Some(s1) = ds1.get_sequence(TAG_ANATOMIC_REGION_SEQUENCE)? else {
+        assert false
+        return ()
+    }
+    assert s1.len() == 1u64
+    assert s1[0u64].get_str(TAG_CODE_VALUE)? == .Some("C001")
+
+    // 2. Undefined-length SQ containing two defined-length items + (FFFE,E0DD).
+    let raw2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    raw2.push_u16_le(0x0008u16)
+    raw2.push_u16_le(0x2218u16)
+    raw2.push_byte(83u8)
+    raw2.push_byte(81u8)
+    raw2.push_u16_le(0u16)
+    raw2.push_u32_le(UNDEFINED_LENGTH)
+    // Item 0 (defined len 12)
+    raw2.push_u16_le(0xFFFEu16)
+    raw2.push_u16_le(0xE000u16)
+    raw2.push_u32_le(12u32)
+    raw2.push_u16_le(0x0008u16)
+    raw2.push_u16_le(0x0100u16)
+    raw2.push_byte(83u8)
+    raw2.push_byte(72u8)
+    raw2.push_u16_le(4u16)
+    raw2.push_str("A001")
+    // Item 1 (defined len 12)
+    raw2.push_u16_le(0xFFFEu16)
+    raw2.push_u16_le(0xE000u16)
+    raw2.push_u32_le(12u32)
+    raw2.push_u16_le(0x0008u16)
+    raw2.push_u16_le(0x0100u16)
+    raw2.push_byte(83u8)
+    raw2.push_byte(72u8)
+    raw2.push_u16_le(4u16)
+    raw2.push_str("B002")
+    // Seq delim (FFFE,E0DD)
+    raw2.push_u16_le(0xFFFEu16)
+    raw2.push_u16_le(0xE0DDu16)
+    raw2.push_u32_le(0u32)
+
+    let ds2: DicomDataset = parse_dataset(raw2.view_of(), .ExplicitVrLittleEndian)?
+    let .Some(s2) = ds2.get_sequence(TAG_ANATOMIC_REGION_SEQUENCE)? else {
+        assert false
+        return ()
+    }
+    assert s2.len() == 2u64
+    assert s2[0u64].get_str(TAG_CODE_VALUE)? == .Some("A001")
+    assert s2[1u64].get_str(TAG_CODE_VALUE)? == .Some("B002")
+}
+
+test "wire_padding_bytes_ui_null_vs_string_space_and_multi_value_arrays" {
+    let ds: DicomDataset = DicomDataset.new()
+    // Odd-length UI (5 bytes -> 6 bytes padded with 0x00)
+    ds.put_str(TAG_SOP_CLASS_UID, .UI, "1.2.3")
+    // Odd-length CS (3 bytes -> 4 bytes padded with 0x20)
+    ds.put_str(TAG_MODALITY, .CS, "OCT")
+    // Multi-valued IS and DS with spaces
+    ds.put_str(TAG_INSTANCE_NUMBER, .IS, " 10 \\ -20 \\ +30 ")
+    ds.put_str(TAG_PIXEL_SPACING, .DS, "0.5\\0.75")
+
+    // Multi-valued numeric arrays: SS (2 values), UL (2 values), FL (2 values), FD (2 values), AT (2 values)
+    let ss_raw: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    ss_raw.push_u16_le((-500i16).to_u16())
+    ss_raw.push_u16_le(1500i16.to_u16())
+    ds.put_bytes(TAG_VERTICES_OF_THE_REGION, .SS, ss_raw.view_of())
+
+    let ul_raw: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    ul_raw.push_u32_le(100u32)
+    ul_raw.push_u32_le(200u32)
+    ds.put_bytes(TAG_REGION_FLAGS, .UL, ul_raw.view_of())
+
+    let at_raw: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    at_raw.push_u16_le(0x0010u16)
+    at_raw.push_u16_le(0x0010u16)
+    at_raw.push_u16_le(0x7FE0u16)
+    at_raw.push_u16_le(0x0010u16)
+    ds.put_bytes(TAG_SELECTOR_ATTRIBUTE, .AT, at_raw.view_of())
+
+    let wire: Vec<u8> = write_dataset(ds, .ExplicitVrLittleEndian)?
+    // Inspect wire padding bytes directly:
+    // Element 0: (0008,0016) UI len=6 -> bytes 0..8 header, 8..14 payload "1.2.3\0"
+    assert wire[13u64] == 0x00u8
+    // Element 1: (0008,0060) CS len=4 -> bytes 14..22 header, 22..26 payload "OCT "
+    assert wire[25u64] == 0x20u8
+
+    // Round-trip through Big Endian and verify multi-value accessors.
+    let wire_be: Vec<u8> = write_dataset(ds, .ExplicitVrBigEndian)?
+    let dec_be: DicomDataset = parse_dataset(wire_be.view_of(), .ExplicitVrBigEndian)?
+
+    let .Some(is_el) = dec_be.get(TAG_INSTANCE_NUMBER) else {
+        assert false
+        return ()
+    }
+    let is_vals: Vec<i64> = is_el.as_is_i64_vec()?
+    assert is_vals.len() == 3u64
+    assert is_vals[0u64] == 10i64
+    assert is_vals[1u64] == -20i64
+    assert is_vals[2u64] == 30i64
+
+    let .Some(ds_el) = dec_be.get(TAG_PIXEL_SPACING) else {
+        assert false
+        return ()
+    }
+    let ds_vals: Vec<f64> = ds_el.as_ds_f64_vec()?
+    assert ds_vals.len() == 2u64
+    assert ds_vals[0u64] == 0.5f64
+    assert ds_vals[1u64] == 0.75f64
+
+    let .Some(ss_el) = dec_be.get(TAG_VERTICES_OF_THE_REGION) else {
+        assert false
+        return ()
+    }
+    let ss_vals: Vec<i16> = ss_el.as_i16_vec()?
+    assert ss_vals.len() == 2u64
+    assert ss_vals[0u64] == -500i16
+    assert ss_vals[1u64] == 1500i16
+
+    let .Some(ul_el) = dec_be.get(TAG_REGION_FLAGS) else {
+        assert false
+        return ()
+    }
+    let ul_vals: Vec<u32> = ul_el.as_u32_vec()?
+    assert ul_vals.len() == 2u64
+    assert ul_vals[0u64] == 100u32
+    assert ul_vals[1u64] == 200u32
+
+    let .Some(at_el) = dec_be.get(TAG_SELECTOR_ATTRIBUTE) else {
+        assert false
+        return ()
+    }
+    let at_vals: Vec<Tag> = at_el.as_at_vec()?
+    assert at_vals.len() == 2u64
+    assert at_vals[0u64] == TAG_PATIENT_NAME
+    assert at_vals[1u64] == TAG_PIXEL_DATA
+}
+
+test "file_meta_error_cases_missing_ts_and_truncated_group_length" {
+    // 1. Missing Transfer Syntax UID (0002,0010) inside File Meta group.
+    let no_ts: std.bytes.Bytes = std.bytes.Bytes.with_capacity(200u64)
+    let i: u64 = 0u64
+    while i < 128u64 {
+        no_ts.push_byte(0u8)
+        i = i + 1u64
+    }
+    no_ts.push_str("DICM")
+    // (0002,0000) UL 4 -> 14 (only (0002,0001) OB [0,1] = 14B)
+    no_ts.push_u16_le(0x0002u16)
+    no_ts.push_u16_le(0x0000u16)
+    no_ts.push_str("UL")
+    no_ts.push_u16_le(4u16)
+    no_ts.push_u32_le(14u32)
+    no_ts.push_u16_le(0x0002u16)
+    no_ts.push_u16_le(0x0001u16)
+    no_ts.push_str("OB")
+    no_ts.push_u16_le(0u16)
+    no_ts.push_u32_le(2u32)
+    no_ts.push_byte(0u8)
+    no_ts.push_byte(1u8)
+
+    let r_missing = try parse_dicom_file(no_ts.view_of())
+    assert r_missing is .Err(.MissingTransferSyntax)
+
+    // 2. Group length larger than remaining buffer.
+    let bad_gl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    let j: u64 = 0u64
+    while j < 128u64 {
+        bad_gl.push_byte(0u8)
+        j = j + 1u64
+    }
+    bad_gl.push_str("DICM")
+    bad_gl.push_u16_le(0x0002u16)
+    bad_gl.push_u16_le(0x0000u16)
+    bad_gl.push_str("UL")
+    bad_gl.push_u16_le(4u16)
+    bad_gl.push_u32_le(9999u32)
+
+    let r_gl = try parse_dicom_file(bad_gl.view_of())
+    assert r_gl is .Err(.UnexpectedEof { .. })
+}
+
+test "implicit_vr_signed_pixel_representation_switches_xs_to_ss" {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    // (0028,0103) PixelRepresentation = 1 (signed)
+    raw.push_u16_le(0x0028u16)
+    raw.push_u16_le(0x0103u16)
+    raw.push_u32_le(2u32)
+    raw.push_u16_le(1u16)
+    // (0028,0120) PixelPaddingValue = -2000 (0xF830)
+    raw.push_u16_le(0x0028u16)
+    raw.push_u16_le(0x0120u16)
+    raw.push_u32_le(2u32)
+    raw.push_u16_le((-2000i16).to_u16())
+
+    let ds: DicomDataset = parse_dataset(raw.view_of(), .ImplicitVrLittleEndian)?
+    let .Some(pad_el) = ds.get(TAG_PIXEL_PADDING_VALUE) else {
+        assert false
+        return ()
+    }
+    assert pad_el.vr == .SS
+    assert pad_el.as_i16()? == -2000i16
+}

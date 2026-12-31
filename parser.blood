@@ -1,0 +1,459 @@
+/// Full DICOM PS3.10 file parser and PS3.5 dataset parser.
+///
+/// Supports:
+/// - 128-byte preamble + `"DICM"` magic prefix (and optional magic-only start)
+/// - File Meta Information Group `0002` (always Explicit VR Little Endian, using
+///   `(0002,0000)` `FileMetaInformationGroupLength` or falling back to end-of-group-`0002`)
+/// - Transfer Syntax dispatch via `(0002,0010)`: Explicit VR LE, Implicit VR LE, Explicit VR BE,
+///   and encapsulated compressed transfer syntaxes (JPEG / JPEG-LS / JPEG 2000 / RLE)
+/// - Nested `SQ` sequences with both defined and undefined (`0xFFFF_FFFF`) lengths and items
+/// - Encapsulated Pixel Data `(7FE0,0010)` Basic Offset Table + fragments + `(FFFE,E0DD)`
+/// - `MAX_DEPTH` (`64`) recursion guard and total element count cap against adversarial payloads
+namespace dicom_wire
+
+/// Safety and compatibility options for DICOM parsing.
+@derive(Copy, Eq, Show)
+pub struct ParseOptions {
+    /// Maximum nested `SQ` depth permitted (default `MAX_DEPTH = 64`).
+    pub max_depth: u32
+    /// Maximum total elements decoded across the root dataset and all nested items.
+    pub max_elements: u64
+    /// When `true`, reject files missing the 128-byte preamble before `"DICM"`.
+    /// When `false`, accept either `[128B preamble]["DICM"]` or leading `"DICM"`.
+    pub require_preamble: bool
+    /// When `true`, store individual File Meta elements in `FileMetaInfo.elements`.
+    pub retain_meta_elements: bool
+}
+
+/// Default strict PS3.10 parse options.
+pub fn ParseOptions.default() -> ParseOptions {
+    ParseOptions {
+        max_depth: MAX_DEPTH,
+        max_elements: DEFAULT_MAX_ELEMENTS,
+        require_preamble: true,
+        retain_meta_elements: false,
+    }
+}
+
+/// Parse a complete DICOM PS3.10 file with default safety options.
+pub fn parse_dicom_file(data: [u8]) -> DicomFile fails { DicomError } {
+    parse_dicom_file_with_options(data, ParseOptions.default())?
+}
+
+/// Parse a complete DICOM PS3.10 file with explicit `ParseOptions`.
+pub fn parse_dicom_file_with_options(data: [u8], opts: ParseOptions) -> DicomFile fails { DicomError } {
+    let reader: DicomReader = DicomReader.new(data, .ExplicitVrLittleEndian)
+
+    // Detect 128B preamble + "DICM", or leading "DICM" if !require_preamble.
+    let preamble: Vec<u8> = if data.len() >= 132u64
+        && data[128u64] == 68u8
+        && data[129u64] == 73u8
+        && data[130u64] == 67u8
+        && data[131u64] == 77u8
+    {
+        let p: [u8] = reader.read_preamble_and_magic()?
+        copy_slice_to_vec(p)
+    } else if !opts.require_preamble
+        && data.len() >= 4u64
+        && data[0u64] == 68u8
+        && data[1u64] == 73u8
+        && data[2u64] == 67u8
+        && data[3u64] == 77u8
+    {
+        reader.read_magic_only()?
+        Vec.new<u8>()
+    } else {
+        // Trigger standard error (UnexpectedEof if < 132, InvalidMagic otherwise).
+        let _ = reader.read_preamble_and_magic()?
+        Vec.new<u8>()
+    }
+
+    let (meta, ts): (FileMetaInfo, TransferSyntax) = parse_file_meta(mut reader, move preamble, opts)?
+    if ts.is_deflated() {
+        fail .UnsupportedTransferSyntax { offset: reader.pos() }
+    }
+
+    let rest: [u8] = data[reader.pos()..data.len()]
+    let dataset: DicomDataset = parse_dataset_with_options(rest, ts, opts)?
+    DicomFile {
+        meta,
+        transfer_syntax: ts,
+        dataset,
+    }
+}
+
+priv fn decode_trimmed_utf8(raw: [u8], vr: Vr, offset: u64) -> str fails { DicomError } {
+    let t: [u8] = trim_dicom_text_bytes(raw, vr)
+    try {
+        std.text.from_utf8_slice(t)?
+    } catch {
+        _ => fail .InvalidUtf8 { offset },
+    }
+}
+
+priv fn parse_file_meta(
+    mut reader: DicomReader,
+    move preamble: Vec<u8>,
+    opts: ParseOptions,
+) -> (FileMetaInfo, TransferSyntax) fails { DicomError } {
+    let group_length: u32 = 0u32
+    let has_group_length: bool = false
+    let meta_end: u64 = reader.source().len()
+
+    let version: (u8, u8) = (0u8, 1u8)
+    let sop_class: str = ""
+    let sop_instance: str = ""
+    let ts_uid: str = ""
+    let ts_opt: Option<TransferSyntax> = .None
+    let impl_class: str = ""
+    let impl_ver: Option<str> = .None
+    let src_ae: Option<str> = .None
+    let send_ae: Option<str> = .None
+    let recv_ae: Option<str> = .None
+    let meta_elems: Vec<DicomElement> = if opts.retain_meta_elements {
+        Vec.with_capacity<DicomElement>(8u64)
+    } else {
+        Vec.new<DicomElement>()
+    }
+
+    // Peek first tag in group 0002 to check for (0002,0000) FileMetaInformationGroupLength.
+    if reader.peek_tag() is .Some(first_tag) {
+        if first_tag == TAG_FILE_META_INFORMATION_GROUP_LENGTH {
+            let .Some(hdr) = reader.next_header()? else {
+                fail .UnexpectedEof { offset: reader.pos(), needed: 8u64 }
+            }
+            if hdr.length != 4u32 {
+                fail .InvalidLength { offset: hdr.value_offset, length: hdr.length }
+            }
+            let raw: [u8] = reader.read_value_slice(4u32)?
+            group_length = std.bytes.load_u32_le(raw, 0u64)
+            has_group_length = true
+            let gl64: u64 = group_length.to_u64()
+            if gl64 > reader.remaining() {
+                fail .UnexpectedEof { offset: reader.pos(), needed: gl64 }
+            }
+            meta_end = reader.pos() + gl64
+            if opts.retain_meta_elements {
+                meta_elems.push(move DicomElement.from_bytes(hdr.tag, hdr.vr, .LittleEndian, raw))
+            }
+        }
+    } else {
+        fail .MissingTransferSyntax
+    }
+
+    while reader.pos() < meta_end {
+        if !has_group_length {
+            let .Some(peeked) = reader.peek_tag() else {
+                break
+            }
+            if peeked.group != 0x0002u16 {
+                break
+            }
+        }
+        let .Some(hdr) = reader.next_header()? else {
+            break
+        }
+        if has_group_length && reader.pos() > meta_end {
+            fail .InvalidLength { offset: hdr.value_offset, length: hdr.length }
+        }
+        if hdr.length == UNDEFINED_LENGTH {
+            fail .InvalidLength { offset: hdr.value_offset, length: hdr.length }
+        }
+        let end_after: u64 = reader.pos() + hdr.length.to_u64()
+        if has_group_length && end_after > meta_end {
+            fail .InvalidLength { offset: hdr.value_offset, length: hdr.length }
+        }
+        let raw: [u8] = reader.read_value_slice(hdr.length)?
+
+        if hdr.tag == TAG_FILE_META_INFORMATION_VERSION {
+            if raw.len() != 2u64 {
+                fail .InvalidLength { offset: hdr.value_offset, length: hdr.length }
+            }
+            version = (raw[0u64], raw[1u64])
+        } else if hdr.tag == TAG_MEDIA_STORAGE_SOP_CLASS_UID {
+            sop_class = decode_trimmed_utf8(raw, .UI, hdr.value_offset)?
+        } else if hdr.tag == TAG_MEDIA_STORAGE_SOP_INSTANCE_UID {
+            sop_instance = decode_trimmed_utf8(raw, .UI, hdr.value_offset)?
+        } else if hdr.tag == TAG_TRANSFER_SYNTAX_UID {
+            ts_uid = decode_trimmed_utf8(raw, .UI, hdr.value_offset)?
+            let .Some(parsed_ts) = TransferSyntax.from_uid_bytes(raw) else {
+                fail .UnsupportedTransferSyntax { offset: hdr.value_offset }
+            }
+            ts_opt = .Some(parsed_ts)
+        } else if hdr.tag == TAG_IMPLEMENTATION_CLASS_UID {
+            impl_class = decode_trimmed_utf8(raw, .UI, hdr.value_offset)?
+        } else if hdr.tag == TAG_IMPLEMENTATION_VERSION_NAME {
+            impl_ver = .Some(decode_trimmed_utf8(raw, .SH, hdr.value_offset)?)
+        } else if hdr.tag == TAG_SOURCE_APPLICATION_ENTITY_TITLE {
+            src_ae = .Some(decode_trimmed_utf8(raw, .AE, hdr.value_offset)?)
+        } else if hdr.tag == TAG_SENDING_APPLICATION_ENTITY_TITLE {
+            send_ae = .Some(decode_trimmed_utf8(raw, .AE, hdr.value_offset)?)
+        } else if hdr.tag == TAG_RECEIVING_APPLICATION_ENTITY_TITLE {
+            recv_ae = .Some(decode_trimmed_utf8(raw, .AE, hdr.value_offset)?)
+        }
+
+        if opts.retain_meta_elements {
+            meta_elems.push(move DicomElement.from_bytes(hdr.tag, hdr.vr, .LittleEndian, raw))
+        }
+    }
+
+    let .Some(ts) = ts_opt else {
+        fail .MissingTransferSyntax
+    }
+
+    let meta: FileMetaInfo = FileMetaInfo {
+        preamble: move preamble,
+        group_length,
+        version,
+        media_storage_sop_class_uid: move sop_class,
+        media_storage_sop_instance_uid: move sop_instance,
+        transfer_syntax_uid: move ts_uid,
+        implementation_class_uid: move impl_class,
+        implementation_version_name: move impl_ver,
+        source_ae_title: move src_ae,
+        sending_ae_title: move send_ae,
+        receiving_ae_title: move recv_ae,
+        elements: move meta_elems,
+    }
+    (move meta, ts)
+}
+
+/// Parse a standalone DICOM PS3.5 dataset (without preamble or File Meta) using `ts`.
+pub fn parse_dataset(data: [u8], ts: TransferSyntax) -> DicomDataset fails { DicomError } {
+    parse_dataset_with_options(data, ts, ParseOptions.default())?
+}
+
+/// Parse a standalone DICOM PS3.5 dataset with explicit `ParseOptions`.
+pub fn parse_dataset_with_options(
+    data: [u8],
+    ts: TransferSyntax,
+    opts: ParseOptions,
+) -> DicomDataset fails { DicomError } {
+    if ts.is_deflated() {
+        fail .UnsupportedTransferSyntax { offset: 0u64 }
+    }
+    let reader: DicomReader = DicomReader.from_parts(
+        data,
+        0u64,
+        ts.is_explicit_vr(),
+        ts.byte_order(),
+        0u32,
+        opts.max_depth,
+    )
+    let count: u64 = 0u64
+    parse_dataset_inner(mut reader, false, opts.max_elements, mut count)?
+}
+
+priv fn parse_encapsulated_pixel_data(
+    mut reader: DicomReader,
+    bo: ByteOrder,
+) -> EncapsulatedPixelData fails { DicomError } {
+    let offsets: Vec<u32> = Vec.new<u32>()
+    let fragments: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let first: bool = true
+
+    while true {
+        let ih: ItemHeader = reader.read_item_header()?
+        if ih.is_sequence_delimitation() {
+            return EncapsulatedPixelData {
+                offset_table: move offsets,
+                fragments: move fragments,
+            }
+        }
+        if !ih.is_item() {
+            fail .InvalidDelimiter {
+                offset: reader.pos(),
+                group: ih.tag.group,
+                element: ih.tag.element,
+            }
+        }
+        if ih.length == UNDEFINED_LENGTH {
+            fail .InvalidLength { offset: reader.pos(), length: ih.length }
+        }
+        let body: [u8] = reader.read_value_slice(ih.length)?
+        if first {
+            first = false
+            if (body.len() & 3u64) != 0u64 {
+                fail .InvalidLength { offset: reader.pos(), length: ih.length }
+            }
+            let n_off: u64 = body.len() >> 2u64
+            if n_off > 0u64 {
+                let off_vec: Vec<u32> = Vec.with_capacity<u32>(n_off)
+                let i: u64 = 0u64
+                while i < body.len() {
+                    off_vec.push(load_u32_bo(body, i, bo))
+                    i = i + 4u64
+                }
+                offsets = move off_vec
+            }
+        } else {
+            fragments.push(move copy_slice_to_vec(body))
+        }
+    }
+    EncapsulatedPixelData {
+        offset_table: move offsets,
+        fragments: move fragments,
+    }
+}
+
+priv fn parse_sequence(
+    mut reader: DicomReader,
+    seq_len: u32,
+    max_elements: u64,
+    mut total_count: u64,
+) -> Vec<DicomDataset> fails { DicomError } {
+    if reader.depth() >= reader.max_depth {
+        fail .MaxDepthExceeded { offset: reader.pos(), max_depth: reader.max_depth }
+    }
+    let next_depth: u32 = reader.depth() + 1u32
+    let explicit: bool = reader.is_explicit_vr()
+    let bo: ByteOrder = reader.byte_order()
+    let max_d: u32 = reader.max_depth
+    let items: Vec<DicomDataset> = Vec.with_capacity<DicomDataset>(4u64)
+
+    if seq_len != UNDEFINED_LENGTH {
+        let sub_bytes: [u8] = reader.read_value_slice(seq_len)?
+        let sub_reader: DicomReader = DicomReader.from_parts(sub_bytes, 0u64, explicit, bo, next_depth, max_d)
+        while !sub_reader.is_empty() {
+            let ih: ItemHeader = sub_reader.read_item_header()?
+            if ih.is_sequence_delimitation() {
+                break
+            }
+            if !ih.is_item() {
+                fail .InvalidDelimiter {
+                    offset: sub_reader.pos(),
+                    group: ih.tag.group,
+                    element: ih.tag.element,
+                }
+            }
+            if ih.length != UNDEFINED_LENGTH {
+                let item_bytes: [u8] = sub_reader.read_value_slice(ih.length)?
+                let item_reader: DicomReader = DicomReader.from_parts(item_bytes, 0u64, explicit, bo, next_depth, max_d)
+                let item_ds: DicomDataset = parse_dataset_inner(mut item_reader, false, max_elements, mut total_count)?
+                items.push(move item_ds)
+            } else {
+                let item_ds: DicomDataset = parse_dataset_inner(mut sub_reader, true, max_elements, mut total_count)?
+                items.push(move item_ds)
+            }
+        }
+        return items
+    }
+
+    // Undefined-length sequence: read (FFFE,E000) items until (FFFE,E0DD).
+    let prev_depth: u32 = reader.depth
+    reader.depth = next_depth
+    while true {
+        let ih: ItemHeader = reader.read_item_header()?
+        if ih.is_sequence_delimitation() {
+            reader.depth = prev_depth
+            return items
+        }
+        if !ih.is_item() {
+            fail .InvalidDelimiter {
+                offset: reader.pos(),
+                group: ih.tag.group,
+                element: ih.tag.element,
+            }
+        }
+        if ih.length != UNDEFINED_LENGTH {
+            let item_bytes: [u8] = reader.read_value_slice(ih.length)?
+            let item_reader: DicomReader = DicomReader.from_parts(item_bytes, 0u64, explicit, bo, next_depth, max_d)
+            let item_ds: DicomDataset = parse_dataset_inner(mut item_reader, false, max_elements, mut total_count)?
+            items.push(move item_ds)
+        } else {
+            let item_ds: DicomDataset = parse_dataset_inner(mut reader, true, max_elements, mut total_count)?
+            items.push(move item_ds)
+        }
+    }
+    reader.depth = prev_depth
+    items
+}
+
+priv fn parse_dataset_inner(
+    mut reader: DicomReader,
+    stop_on_item_delim: bool,
+    max_elements: u64,
+    mut total_count: u64,
+) -> DicomDataset fails { DicomError } {
+    let bo: ByteOrder = reader.byte_order()
+    let init_cap: u64 = if reader.depth() == 0u32 { 48u64 } else { 8u64 }
+    let ds: DicomDataset = DicomDataset.with_capacity(bo, init_cap)
+
+    while true {
+        let .Some(hdr) = reader.next_header()? else {
+            if stop_on_item_delim {
+                fail .UnexpectedEof { offset: reader.pos(), needed: 8u64 }
+            }
+            return ds
+        }
+
+        if hdr.tag == TAG_ITEM_DELIMITATION {
+            if hdr.length != 0u32 {
+                fail .InvalidLength { offset: hdr.value_offset, length: hdr.length }
+            }
+            if stop_on_item_delim {
+                return ds
+            }
+            fail .InvalidDelimiter {
+                offset: hdr.value_offset,
+                group: hdr.tag.group,
+                element: hdr.tag.element,
+            }
+        }
+
+        if hdr.tag.is_delimiter() {
+            fail .InvalidDelimiter {
+                offset: hdr.value_offset,
+                group: hdr.tag.group,
+                element: hdr.tag.element,
+            }
+        }
+
+        total_count = total_count + 1u64
+        if total_count > max_elements {
+            fail .ElementLimitExceeded { max_elements }
+        }
+
+        if hdr.is_encapsulated_pixel_data() {
+            let enc: EncapsulatedPixelData = parse_encapsulated_pixel_data(mut reader, bo)?
+            let el: DicomElement = DicomElement {
+                tag: hdr.tag,
+                vr: .OB,
+                length: UNDEFINED_LENGTH,
+                byte_order: bo,
+                value: .Encapsulated(move enc),
+            }
+            ds.elements.push(move el)
+        } else if hdr.is_sequence() {
+            let items: Vec<DicomDataset> = parse_sequence(mut reader, hdr.length, max_elements, mut total_count)?
+            let el: DicomElement = DicomElement {
+                tag: hdr.tag,
+                vr: .SQ,
+                length: hdr.length,
+                byte_order: bo,
+                value: .Sequence(move items),
+            }
+            ds.elements.push(move el)
+        } else {
+            let body: [u8] = reader.read_value_slice(hdr.length)?
+            let set_signed: Option<bool> = if hdr.tag == TAG_PIXEL_REPRESENTATION && body.len() >= 2u64 {
+                .Some(load_u16_bo(body, 0u64, bo) != 0u16)
+            } else {
+                .None
+            }
+            let payload: Vec<u8> = copy_slice_to_vec(body)
+            if set_signed is .Some(s) {
+                reader.set_signed_pixel_data(s)
+            }
+            let el: DicomElement = DicomElement {
+                tag: hdr.tag,
+                vr: hdr.vr,
+                length: hdr.length,
+                byte_order: bo,
+                value: .Bytes(move payload),
+            }
+            ds.elements.push(move el)
+        }
+    }
+    ds
+}
