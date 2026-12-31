@@ -1,5 +1,9 @@
 # dicom-wire (`dicom_wire` v0.1.0)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/dicom-wire@v0.1.0 --name dicom_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) binary parser, serializer, zero-copy streaming scanner, standard tag dictionary, and PHI anonymizer for **NEMA DICOM PS3.5 / PS3.10** medical imaging files.
 
 ## Highlights
@@ -75,6 +79,27 @@ blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `dicom-core` 0.10.1 + `dicom-object` 0.10.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`3456709418508918405`), ABBA interleaving, and `5×` liveness gates. Full harness and all 124 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 119-dicom-wire Benchmark Workload (NEMA DICOM PS3.5 / PS3.10 Binary Parsing Across Explicit LE, Implicit LE & Explicit BE)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.104 ms/call | 0.296 ms/call | **Blood 2.85× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1888 KiB | 3500 KiB | -46% |
+| **Native ELF binary** (stripped release) | 186.8 KiB | 1084.2 KiB | -83% |
+| **Release build time** (cold) | 1.8s | 13.3s | 7.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.152 ms/call | 0.410 ms/call | **Blood 2.71× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 63.2 KiB / **20.4 KiB** | 662.4 KiB / 279.6 KiB | -93% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 41.5 KiB / **17.8 KiB** | 612.6 KiB / 280.9 KiB | -94% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0` (0.96s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 2.85× faster natively** (`0.104 ms` vs `0.296 ms`) and **Blood is 2.71× faster in WASM32** (-94% `Oz` gz), with `0 unsafe`, `caps: []`, -83% native ELF, and -46% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
 
