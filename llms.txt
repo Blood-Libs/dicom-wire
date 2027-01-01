@@ -1,0 +1,29 @@
+# dicom-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) medical DICOM PS3.5/PS3.10 binary codec (Explicit/Implicit VR LE/BE, all 34 VRs, nested SQ, encapsulated PixelData, writer & PHI anonymizer)
+
+- Version: v0.1.0
+- Package name: dicom_wire
+- Install: `blood pkg add github:Blood-Libs/dicom-wire@v0.1.0 --name dicom_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/dicom-wire
+- Docs: https://blood-libs.github.io/dicom-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.104 ms vs Rust 0.296 ms (2.85x Rust/Blood)
+- WASM32: Blood 0.152 ms vs Rust 0.410 ms
+- Native ELF: Blood 186.8 KiB vs Rust 1084.2 KiB (-83%)
+- Peak RSS: Blood 1888 KiB vs Rust 3500 KiB (-46%)
+
+## Modules (8 source files, 4871 LOC, 25 pub fn)
+- `anonymize.blood` (145 LOC, 5 pub fn, 1 pub types)
+- `dataset.blood` (998 LOC, 3 pub fn, 6 pub types)
+- `dict.blood` (463 LOC, 3 pub fn, 150 pub types)
+- `error.blood` (42 LOC, 0 pub fn, 1 pub types)
+- `parser.blood` (459 LOC, 4 pub fn, 1 pub types)
+- `reader.blood` (434 LOC, 3 pub fn, 3 pub types)
+- `types.blood` (643 LOC, 1 pub fn, 27 pub types)
+- `writer.blood` (475 LOC, 6 pub fn, 1 pub types)
